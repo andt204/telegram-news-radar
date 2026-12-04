@@ -1,0 +1,25 @@
+services:
+  news-radar:
+    build: .
+    container_name: telegram-news-radar
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+
+  # Tùy chọn mở rộng: bật RSSHub để tạo RSS cho các web/mạng xã hội chưa có sẵn RSS.
+  # Chạy kèm bằng lệnh: docker compose --profile rsshub up -d
+  rsshub:
+    image: diygod/rsshub:latest
+    container_name: telegram-news-rsshub
+    restart: unless-stopped
+    profiles:
+      - rsshub
+    ports:
+      - "1200:1200"
+    environment:
+      NODE_ENV: production
+      CACHE_TYPE: memory

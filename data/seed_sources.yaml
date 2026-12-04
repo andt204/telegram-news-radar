@@ -1,0 +1,222 @@
+# Dữ liệu khởi tạo mẫu khi chạy lần đầu (chỉ nạp khi Database còn trống).
+# Bạn có thể bật/tắt hoặc thêm mới trực tiếp trên Telegram qua lệnh /watch và /source.
+
+watch_items:
+  - slug: ai_plans
+    name: "Gói đăng ký & Credit AI"
+    description: >
+      Khuyến mãi, gói miễn phí, giảm giá, student plan, thay đổi bảng giá,
+      hoặc tặng API credit của ChatGPT Plus, Claude Pro, Gemini, Cursor,
+      Windsurf, Perplexity, OpenRouter, Copilot, API LLM miễn phí.
+    exclude_rules: >
+      Bỏ qua tin ra mắt model mới, benchmark, drama hoặc review tính năng
+      nếu KHÔNG liên quan đến giá, khuyến mãi, gói đăng ký hay credit miễn phí.
+    status: active
+
+  - slug: free_vps
+    name: "Free VPS & Cloud rẻ"
+    description: >
+      VPS miễn phí, cloud free tier (Oracle Cloud, AWS, GCP, Azure, Cloudflare),
+      hosting miễn phí, coupon giảm giá VPS/Server dưới 3 USD/tháng hoặc dưới 20 USD/năm,
+      ưu đãi sinh viên GitHub Student Pack, tài nguyên cloud miễn phí.
+    exclude_rules: >
+      Bỏ qua bài hỏi đáp kỹ thuật cài đặt lỗi, tin tuyển dụng,
+      hoặc quảng cáo VPS/Dedicated server giá cao trên 10 USD/tháng.
+    status: active
+
+sources:
+  - type: rss
+    identifier: "https://lowendbox.com/feed/"
+    title: "LowEndBox VPS Deals"
+    poll_interval_min: 15
+    enabled: true
+
+  - type: rss
+    identifier: "https://lowendtalk.com/categories/offers/feed.rss"
+    title: "LowEndTalk Offers"
+    poll_interval_min: 15
+    enabled: true
+
+  - type: reddit
+    identifier: "https://www.reddit.com/r/selfhosted+webhosting+freebies/search.rss?q=free+OR+promo+OR+coupon+OR+credit+OR+deal&restrict_sr=1&sort=new"
+    title: "Reddit Free VPS & Freebies"
+    poll_interval_min: 10
+    enabled: true
+
+  - type: reddit
+    identifier: "https://www.reddit.com/r/LocalLLaMA+ClaudeAI+ChatGPT+cursor/search.rss?q=free+OR+credit+OR+promo+OR+discount+OR+student+OR+pricing+OR+pro&restrict_sr=1&sort=new"
+    title: "Reddit AI Plans & Credits"
+    poll_interval_min: 10
+    enabled: true
+
+  - type: rss
+    identifier: "https://hn.algolia.com/api/v1/search_by_date?query=free%20vps%20OR%20api%20credits%20OR%20claude%20pro%20OR%20chatgpt%20plus&tags=story&hitsPerPage=15"
+    title: "Hacker News AI & VPS Deals"
+    poll_interval_min: 15
+    enabled: true
+
+  # --- AI & Gói AI ---
+  - type: rss
+    identifier: "https://openai.com/news/rss.xml"
+    title: "OpenAI Official News"
+    poll_interval_min: 20
+    enabled: true
+
+  - type: rss
+    identifier: "https://techcrunch.com/category/artificial-intelligence/feed/"
+    title: "TechCrunch AI"
+    poll_interval_min: 15
+    enabled: true
+
+  - type: rss
+    identifier: "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml"
+    title: "The Verge AI"
+    poll_interval_min: 20
+    enabled: true
+
+  - type: rss
+    identifier: "https://simonwillison.net/atom/everything/"
+    title: "Simon Willison AI"
+    poll_interval_min: 20
+    enabled: true
+
+  - type: telegram
+    identifier: "@ai_newz"
+    title: "AI News Telegram"
+    poll_interval_min: 15
+    enabled: true
+
+  # --- AI API Mien Phi & Credit ---
+  - type: telegram
+    identifier: "@geekwo_deals"
+    title: "GeekWo AI & Free API Deals"
+    poll_interval_min: 10
+    enabled: true
+
+  - type: reddit
+    identifier: "https://www.reddit.com/r/openrouter+GeminiAI+GoogleGeminiAI+DeepSeek+SillyTavernAI+MistralAI/search.rss?q=free+api+OR+free+tier+OR+free+model+OR+free+credit+OR+api+credit+OR+free+token+OR+free+quota+OR+%3Afree+OR+promo+OR+grant+OR+no+credit+card&restrict_sr=1&sort=new"
+    title: "Reddit Free AI APIs (OpenRouter/Gemini/DeepSeek)"
+    poll_interval_min: 10
+    enabled: true
+
+  - type: reddit
+    identifier: "https://www.reddit.com/r/OpenAI+ClaudeCode+LLMDevs+LocalLLM+ollama+AI_Agents/search.rss?q=free+api+OR+free+tier+OR+api+credit+OR+free+credit+OR+free+quota+OR+free+token+OR+nvidia+nim+OR+groq+OR+cerebras+OR+github+models&restrict_sr=1&sort=new"
+    title: "Reddit AI Dev API Credits"
+    poll_interval_min: 10
+    enabled: true
+
+  - type: rss
+    identifier: "https://www.v2ex.com/feed/deals.xml"
+    title: "V2EX Deals & AI Freebies"
+    poll_interval_min: 10
+    enabled: true
+
+  - type: rss
+    identifier: "https://github.com/OuterSpacee/free-ai-apis/commits/main.atom"
+    title: "GitHub free-ai-apis Updates"
+    poll_interval_min: 30
+    enabled: true
+
+  - type: rss
+    identifier: "https://blog.google/technology/developers/rss/"
+    title: "Google Developers (Gemini API)"
+    poll_interval_min: 20
+    enabled: true
+
+  - type: rss
+    identifier: "https://vercel.com/atom"
+    title: "Vercel AI Gateway & Blog"
+    poll_interval_min: 30
+    enabled: true
+
+  - type: rss
+    identifier: "https://hn.algolia.com/api/v1/search_by_date?query=openrouter&tags=story&hitsPerPage=15"
+    title: "HN OpenRouter & Models"
+    poll_interval_min: 20
+    enabled: true
+
+  # --- Free VPS & Cloud ---
+  - type: rss
+    identifier: "https://github.com/ripienaar/free-for-dev/commits/master.atom"
+    title: "free-for-dev Updates"
+    poll_interval_min: 30
+    enabled: true
+
+  - type: rss
+    identifier: "https://blog.cloudflare.com/rss/"
+    title: "Cloudflare Blog"
+    poll_interval_min: 30
+    enabled: true
+
+  # --- Công nghệ (Tech) ---
+  - type: rss
+    identifier: "https://feeds.arstechnica.com/arstechnica/index"
+    title: "Ars Technica"
+    poll_interval_min: 20
+    enabled: true
+
+  # --- Săn Sale & Deal ---
+  - type: reddit
+    identifier: "https://www.reddit.com/r/AppHookup+FreeGameFindings/new/.rss"
+    title: "Reddit AppHookup & Free Deals"
+    poll_interval_min: 15
+    enabled: true
+
+  - type: rss
+    identifier: "https://9to5toys.com/feed/"
+    title: "9to5Toys Tech Deals"
+    poll_interval_min: 20
+    enabled: true
+
+  # --- Tiền ảo & Crypto ---
+  - type: telegram
+    identifier: "@wublockchainenglish"
+    title: "Wu Blockchain"
+    poll_interval_min: 15
+    enabled: true
+
+  - type: telegram
+    identifier: "@watcherguru"
+    title: "Watcher.Guru"
+    poll_interval_min: 15
+    enabled: true
+
+  - type: rss
+    identifier: "https://www.coindesk.com/arc/outboundfeeds/rss/"
+    title: "CoinDesk Crypto"
+    poll_interval_min: 20
+    enabled: true
+
+  - type: rss
+    identifier: "https://cointelegraph.com/rss"
+    title: "Cointelegraph Crypto"
+    poll_interval_min: 20
+    enabled: true
+
+  # --- Kiếm tiền MMO & Indie SaaS ---
+  - type: reddit
+    identifier: "https://www.reddit.com/r/beermoney+SideProject+juststart/new/.rss"
+    title: "Reddit MMO & Side Hustle"
+    poll_interval_min: 20
+    enabled: true
+
+  - type: rss
+    identifier: "https://www.producthunt.com/feed"
+    title: "Product Hunt Launches"
+    poll_interval_min: 25
+    enabled: true
+
+topic_categories:
+  - AI
+  - Tech
+  - Deal
+  - Crypto
+  - MMO
+  - Other
+  - Digest
+
+blocked_keywords:
+  - "airdrop claim now"
+  - "guaranteed profit"
+  - "casino"
+  - "slot game"

@@ -1,0 +1,72 @@
+"""Auto-discover RSS/Atom feed URLs from homepage HTML links."""
+
+from urllib.parse import urljoin, urlparse
+
+from bs4 import BeautifulSoup
+import httpx
+
+_FEED_CONTENT_TYPES = (
+    "application/rss+xml",
+    "application/atom+xml",
+    "application/xml",
+    "text/xml",
+)
+
+_COMMON_FEED_PATHS = (
+    "/feed/",
+    "/feed",
+    "/rss",
+    "/rss.xml",
+    "/feed.xml",
+    "/atom.xml",
+)
+
+
+def _looks_like_feed(content_type: str, body: str) -> bool:
+    ctype = content_type.lower()
+    if any(t in ctype for t in _FEED_CONTENT_TYPES):
+        return True
+    head = body.lstrip()[:300].lower()
+    return "<rss" in head or "<feed" in head or "<rdf:rdf" in head
+
+
+async def discover_feed_url(
+    url: str,
+    client: httpx.AsyncClient,
+    timeout: float = 12.0,
+) -> tuple[str, str | None]:
+    """Resolve an RSS/Atom feed URL from a direct feed or website homepage URL.
+
+    Returns (feed_url, optional_site_title). Raises ValueError if no feed is found.
+    """
+    resp = await client.get(url, follow_redirects=True, timeout=timeout)
+    resp.raise_for_status()
+    final_url = str(resp.url)
+    content_type = resp.headers.get("content-type", "")
+
+    if _looks_like_feed(content_type, resp.text):
+        return final_url, None
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    site_title = soup.title.string.strip() if soup.title and soup.title.string else None
+
+    for link in soup.find_all("link", rel=lambda r: r and "alternate" in r):
+        link_type = (link.get("type") or "").lower()
+        href = link.get("href")
+        if href and any(t in link_type for t in ("rss", "atom", "xml")):
+            return urljoin(final_url, str(href)), site_title
+
+    parsed = urlparse(final_url)
+    base_origin = f"{parsed.scheme}://{parsed.netloc}"
+    for suffix in _COMMON_FEED_PATHS:
+        candidate = f"{base_origin}{suffix}"
+        try:
+            probe = await client.get(candidate, follow_redirects=True, timeout=8.0)
+            if probe.status_code < 400 and _looks_like_feed(
+                probe.headers.get("content-type", ""), probe.text
+            ):
+                return str(probe.url), site_title
+        except httpx.HTTPError:
+            continue
+
+    raise ValueError(f"Khong tim thay link RSS/Atom nao tai {final_url}")
