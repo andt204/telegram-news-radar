@@ -5,9 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
+    name: CI (pytest on Ubuntu)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -26,3 +32,21 @@ jobs:
 
       - name: Run pytest suite
         run: pytest -q
+
+  deploy:
+    name: CD (Windows Self-Hosted Deploy)
+    needs: test
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, Windows, X64, telegram-news-radar]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy and restart bot on Windows host
+        shell: powershell
+        run: |
+          if (-not $env:RADAR_DEPLOY_DIR) {
+            Write-Error "RADAR_DEPLOY_DIR is not configured in runner .env"
+            exit 1
+          }
+          & ".\scripts\deploy_local.ps1" -DeployDir $env:RADAR_DEPLOY_DIR
