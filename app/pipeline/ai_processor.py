@@ -1,5 +1,7 @@
 """AI analysis backend (Google Gemini primary, OpenAI-compatible fallback)."""
 
+from __future__ import annotations
+
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
