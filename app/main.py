@@ -18,11 +18,13 @@ from app.collectors.telegram_userbot import TelegramUserbot
 from app.config import Settings, get_settings
 from app.models.database import Database
 from app.models.schemas import RawPost
+from app.observability import RadarTracer
 from app.pipeline.ai_processor import AIProcessor
 from app.pipeline.worker import PipelineWorker
 from app.repositories.post_repo import PostRepository
 from app.repositories.settings_repo import SettingsRepository
 from app.repositories.source_repo import SourceRepository
+from app.repositories.usage_repo import UsageRepository
 from app.repositories.watch_repo import WatchRepository
 from app.scheduler.jobs import create_scheduler
 
@@ -62,6 +64,8 @@ async def run_app() -> None:
     watch_repo = WatchRepository(db)
     source_repo = SourceRepository(db)
     post_repo = PostRepository(db)
+    usage_repo = UsageRepository(db)
+    tracer = RadarTracer.from_settings(settings)
 
     queue: asyncio.Queue[RawPost] = asyncio.PriorityQueue(maxsize=500)
     http_client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
@@ -71,7 +75,12 @@ async def run_app() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     publisher = TelegramPublisher(bot=bot, target_group_id=settings.target_group_id)
-    ai_processor = AIProcessor(settings=settings)
+    ai_processor = AIProcessor(
+        settings=settings,
+        usage_repo=usage_repo,
+        settings_repo=settings_repo,
+        tracer=tracer,
+    )
     userbot = TelegramUserbot(
         settings=settings,
         source_repo=source_repo,
@@ -139,6 +148,7 @@ async def run_app() -> None:
             userbot=userbot,
             publisher=publisher,
             http_client=http_client,
+            usage_repo=usage_repo,
         )
     finally:
         logger.info("Shutting down Telegram News Radar...")
@@ -150,6 +160,7 @@ async def run_app() -> None:
         await feed_poller.close()
         await http_client.aclose()
         await bot.session.close()
+        tracer.shutdown()
         await db.close()
 
 

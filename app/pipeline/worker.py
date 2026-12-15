@@ -10,7 +10,7 @@ from loguru import logger
 
 from app.collectors.content_extractor import maybe_enrich_full_text
 from app.models.schemas import AIAnalysisResult, RawPost, WatchItemRecord
-from app.pipeline.ai_processor import AIAnalyzerProtocol
+from app.pipeline.ai_processor import AIAnalyzerProtocol, BudgetExceededError
 from app.pipeline.deduplicator import check_post_filter
 from app.pipeline.router import decide_routing
 from app.repositories.post_repo import PostRepository
@@ -136,7 +136,21 @@ class PipelineWorker:
 
             watches = await self.watch_repo.list_watches(("active", "digest_only"))
             watch_by_slug = {w.slug: w for w in watches}
-            analysis = await self.ai_processor.analyze(enriched_post, watches)
+            try:
+                analysis = await self.ai_processor.analyze(enriched_post, watches)
+            except BudgetExceededError as exc:
+                logger.warning(
+                    "Post '{}' from {} skipped by budget guard: {}",
+                    raw_post.external_id,
+                    raw_post.source_name,
+                    exc,
+                )
+                if raw_post.notify_chat_id and hasattr(self.publisher, "notify_admin"):
+                    await self.publisher.notify_admin(  # type: ignore[attr-defined]
+                        raw_post.notify_chat_id,
+                        f"🛑 <b>Tạm dừng AI do chạm hạn mức:</b> {html.escape(str(exc))}",
+                    )
+                return "budget_blocked"
 
             mode = await self.settings_repo.get_mode()
             threshold = await self.settings_repo.get_threshold()

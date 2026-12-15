@@ -43,6 +43,7 @@ from app.config import Settings
 from app.repositories.post_repo import PostRepository
 from app.repositories.settings_repo import SettingsRepository
 from app.repositories.source_repo import SourceRepository
+from app.repositories.usage_repo import UsageRepository
 from app.repositories.watch_repo import WatchRepository
 from app.scheduler.jobs import run_digest_job
 
@@ -145,6 +146,7 @@ async def cb_dashboard(
     post_repo: PostRepository,
     userbot: TelegramUserbot,
     publisher: TelegramPublisher,
+    usage_repo: UsageRepository | None = None,
 ) -> None:
     if not is_admin(callback.from_user.id, settings):
         await callback.answer("⛔ Chỉ Admin mới thao tác được.", show_alert=True)
@@ -241,6 +243,7 @@ async def cb_dashboard(
                 source_repo=source_repo,
                 post_repo=post_repo,
                 userbot=userbot,
+                usage_repo=usage_repo,
             )
             await _safe_edit(
                 callback.message,

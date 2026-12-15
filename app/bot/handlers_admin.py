@@ -38,6 +38,8 @@ from app.bot.middlewares import is_admin
 from app.bot.publisher import TelegramPublisher
 from app.bot.topic_provisioner import auto_provision_all_topics, ensure_watch_topic
 from app.bot.views import (
+    render_budget_recent_html,
+    render_budget_status_html,
     render_dashboard_text,
     render_deal_hub_text,
     render_source_list_text,
@@ -52,6 +54,15 @@ from app.config import Settings
 from app.repositories.post_repo import PostRepository
 from app.repositories.settings_repo import SettingsRepository
 from app.repositories.source_repo import SourceRepository, parse_source_input
+from app.repositories.usage_repo import (
+    SETTING_BUDGET_BYPASS_DAY,
+    SETTING_BUDGET_MODE,
+    SETTING_BUDGET_REQUEST_LIMIT,
+    SETTING_BUDGET_TOKEN_LIMIT,
+    VALID_BUDGET_MODES,
+    UsageRepository,
+    today_utc7_str,
+)
 from app.repositories.watch_repo import WatchRepository
 from app.scheduler.jobs import run_digest_job
 
@@ -61,6 +72,7 @@ BOT_COMMANDS = [
     BotCommand(command="menu", description="Mở Bảng điều khiển nút bấm trực quan"),
     BotCommand(command="deal", description="Mở Trung tâm Săn Sale & Deal trực quan"),
     BotCommand(command="status", description="Xem trạng thái hệ thống & thống kê 24h"),
+    BotCommand(command="budget", description="Xem & chỉnh giới hạn token/request AI trong ngày"),
     BotCommand(command="watch", description="Quản lý nhu cầu săn tin (list | add Tên|Mô tả | del)"),
     BotCommand(command="source", description="Quản lý nguồn tin (list | add @kênh/URL | import | sync_tg)"),
     BotCommand(command="mode", description="Đổi chế độ lọc: /mode strict hoặc /mode broad"),
@@ -131,6 +143,7 @@ async def cmd_start(
     source_repo: SourceRepository,
     post_repo: PostRepository,
     userbot: TelegramUserbot,
+    usage_repo: UsageRepository | None = None,
 ) -> None:
     if not await _require_admin(message, settings):
         return
@@ -153,6 +166,7 @@ async def cmd_start(
         source_repo=source_repo,
         post_repo=post_repo,
         userbot=userbot,
+        usage_repo=usage_repo,
     )
 
 
@@ -167,6 +181,7 @@ async def cmd_menu(
     source_repo: SourceRepository,
     post_repo: PostRepository,
     userbot: TelegramUserbot,
+    usage_repo: UsageRepository | None = None,
 ) -> None:
     if not await _require_admin(message, settings):
         return
@@ -181,6 +196,7 @@ async def cmd_menu(
         source_repo=source_repo,
         post_repo=post_repo,
         userbot=userbot,
+        usage_repo=usage_repo,
     )
     await message.reply(
         text,
@@ -239,6 +255,7 @@ async def cmd_help(message: Message, settings: Settings) -> None:
         "• /source sync_tg — Chọn nhanh từ các kênh Userbot đã tham gia\n"
         "• <i>Mẹo:</i> Forward 1 bài từ kênh bất kỳ vào đây để theo dõi 1 chạm!\n\n"
         "<b>4. Khác:</b>\n"
+        "• /budget — Xem/chỉnh giới hạn token/request AI trong ngày\n"
         "• /block list | add &lt;từ&gt; | del &lt;từ&gt;\n"
         "• /digest — Gửi ngay bản tin tổng hợp cuối ngày"
     )
@@ -256,6 +273,7 @@ async def cmd_status(
     source_repo: SourceRepository,
     post_repo: PostRepository,
     userbot: TelegramUserbot,
+    usage_repo: UsageRepository | None = None,
 ) -> None:
     if not await _require_admin(message, settings):
         return
@@ -268,8 +286,125 @@ async def cmd_status(
         source_repo=source_repo,
         post_repo=post_repo,
         userbot=userbot,
+        usage_repo=usage_repo,
     )
     await message.reply(text, parse_mode=ParseMode.HTML)
+
+
+@admin_router.message(Command("budget"))
+async def cmd_budget(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+    settings_repo: SettingsRepository,
+    usage_repo: UsageRepository | None = None,
+) -> None:
+    if not await _require_admin(message, settings):
+        return
+    await state.clear()
+    if usage_repo is None:
+        await message.reply("⚠️ UsageRepository chưa sẵn sàng.")
+        return
+
+    raw_args = (message.text or "").split()[1:]
+    sub = raw_args[0].lower() if raw_args else "status"
+
+    if sub in ("", "status"):
+        text = await render_budget_status_html(
+            settings=settings,
+            settings_repo=settings_repo,
+            usage_repo=usage_repo,
+        )
+        await message.reply(text, parse_mode=ParseMode.HTML)
+        return
+
+    if sub == "recent":
+        limit = 10
+        if len(raw_args) >= 2:
+            try:
+                limit = max(1, min(30, int(raw_args[1])))
+            except ValueError:
+                await message.reply(
+                    "❌ Số dòng phải là số nguyên (1-30). VD: <code>/budget recent 10</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+        text = await render_budget_recent_html(usage_repo=usage_repo, limit=limit)
+        await message.reply(text, parse_mode=ParseMode.HTML)
+        return
+
+    if sub == "set" and len(raw_args) >= 3:
+        target = raw_args[1].lower()
+        try:
+            value = int(raw_args[2])
+        except ValueError:
+            await message.reply("❌ Giá trị phải là số nguyên >= 0.", parse_mode=ParseMode.HTML)
+            return
+        if value < 0:
+            await message.reply(
+                "❌ Giá trị phải >= 0 (0 = không giới hạn).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if target in ("tokens", "token"):
+            await settings_repo.set_setting(SETTING_BUDGET_TOKEN_LIMIT, str(value))
+            label = f"{value:,}" if value > 0 else "không giới hạn"
+            await message.reply(
+                f"✅ Đã đặt giới hạn token/ngày: <b>{label}</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if target in ("requests", "request", "req"):
+            await settings_repo.set_setting(SETTING_BUDGET_REQUEST_LIMIT, str(value))
+            label = f"{value:,}" if value > 0 else "không giới hạn"
+            await message.reply(
+                f"✅ Đã đặt giới hạn request/ngày: <b>{label}</b>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+    if sub == "mode" and len(raw_args) >= 2:
+        new_mode = raw_args[1].lower()
+        if new_mode not in VALID_BUDGET_MODES:
+            await message.reply(
+                "❌ Mode hợp lệ: <code>block</code> | <code>warn</code> | <code>off</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await settings_repo.set_setting(SETTING_BUDGET_MODE, new_mode)
+        await message.reply(
+            f"✅ Đã chuyển chế độ AI budget sang <code>{new_mode.upper()}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if sub == "resume":
+        day = today_utc7_str()
+        await settings_repo.set_setting(SETTING_BUDGET_BYPASS_DAY, day)
+        await message.reply(
+            f"✅ Đã tạm mở chặn budget cho hết ngày <code>{day}</code> (UTC+7).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if sub == "reset":
+        deleted = await usage_repo.reset_day()
+        await settings_repo.set_setting(SETTING_BUDGET_BYPASS_DAY, "")
+        await message.reply(
+            f"✅ Đã xóa <b>{deleted}</b> bản ghi usage AI của ngày <code>{today_utc7_str()}</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await message.reply(
+        "❓ Cú pháp:\n"
+        "• <code>/budget</code> hoặc <code>/budget status</code>\n"
+        "• <code>/budget recent [N]</code>\n"
+        "• <code>/budget set tokens &lt;N&gt;</code> | <code>requests &lt;N&gt;</code>\n"
+        "• <code>/budget mode block|warn|off</code>\n"
+        "• <code>/budget resume</code> | <code>/budget reset</code>",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 @admin_router.message(Command("mode"))

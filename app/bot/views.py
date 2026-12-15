@@ -10,6 +10,7 @@ from app.models.schemas import SourceRecord, WatchItemRecord
 from app.repositories.post_repo import PostRepository
 from app.repositories.settings_repo import SettingsRepository
 from app.repositories.source_repo import SourceRepository
+from app.repositories.usage_repo import UsageRepository
 from app.repositories.watch_repo import WatchRepository
 from app.time_utils import format_utc7, now_utc7
 
@@ -27,6 +28,7 @@ async def render_dashboard_text(
     source_repo: SourceRepository,
     post_repo: PostRepository,
     userbot: TelegramUserbot,
+    usage_repo: UsageRepository | None = None,
 ) -> str:
     """Build HTML overview text for the central control panel."""
     mode = await settings_repo.get_mode()
@@ -41,11 +43,11 @@ async def render_dashboard_text(
     if settings.ai_provider == "gemini":
         ai_model = settings.gemini_model
     else:
-        fb_count = len(settings.openai_fallback_models)
+        primary_model, fb_count = settings.describe_openai_chain()
         ai_model = (
-            f"{settings.openai_model} (+{fb_count} fallback)"
+            f"{primary_model} (+{fb_count} fallback)"
             if fb_count > 0
-            else settings.openai_model
+            else primary_model
         )
     mode_desc = (
         "Chỉ gửi tin khớp Watchlist đang bật"
@@ -71,6 +73,26 @@ async def render_dashboard_text(
             f"Lọc bỏ <b>{stats.get('dropped', 0)}</b>"
         ),
     ]
+    if usage_repo is not None:
+        usage = await usage_repo.get_daily_summary()
+        budget = await usage_repo.get_effective_budget(settings, settings_repo)
+        tok_limit = budget["daily_token_limit"]
+        req_limit = budget["daily_request_limit"]
+        mode_badge = html.escape(str(budget["mode"]).upper())
+        if budget.get("bypass_day") == usage["day_local"]:
+            mode_badge += " (tạm mở)"
+        err_note = ""
+        if usage["error_requests"] or usage["fallback_requests"]:
+            err_note = (
+                f" | lỗi <b>{usage['error_requests']}</b>"
+                f" (429/402: {usage['rate_limit_requests']}, fb: {usage['fallback_requests']})"
+            )
+        lines.append(
+            f"• <b>AI hôm nay ({html.escape(usage['day_local'])}):</b> "
+            f"<b>{usage['total_tokens']:,}</b>/{tok_limit:,} tok | "
+            f"<b>{usage['requests']:,}</b>/{req_limit:,} req | "
+            f"<code>{mode_badge}</code>{err_note}"
+        )
     return "\n".join(lines)
 
 
@@ -82,6 +104,7 @@ async def render_status_text(
     source_repo: SourceRepository,
     post_repo: PostRepository,
     userbot: TelegramUserbot,
+    usage_repo: UsageRepository | None = None,
 ) -> str:
     """Build detailed status text including active watch topic bindings."""
     base = await render_dashboard_text(
@@ -91,22 +114,169 @@ async def render_status_text(
         source_repo=source_repo,
         post_repo=post_repo,
         userbot=userbot,
+        usage_repo=usage_repo,
     )
-    watches = await watch_repo.list_watches(("active",))
-    if not watches:
-        return base
+    sections: list[str] = [base]
 
-    extra = ["\n<b>🎯 Đang săn tin cho:</b>"]
-    for w in watches:
-        topic_str = (
-            f"Topic <code>{w.target_thread_id}</code>"
-            if w.target_thread_id is not None
-            else "Chưa bind Topic (fallback)"
+    if usage_repo is not None:
+        usage = await usage_repo.get_daily_summary()
+        if usage["by_host"]:
+            host_lines = ["\n<b>📡 AI Providers hôm nay:</b>"]
+            for h in usage["by_host"]:
+                host_lines.append(
+                    f"  - <code>{html.escape(h['host'])}</code>: "
+                    f"<b>{h['requests']:,}</b> req | "
+                    f"<b>{h['total_tokens']:,}</b> tok | "
+                    f"lỗi {h['error_requests']} (429/402: {h['rate_limit_requests']})"
+                )
+            sections.append("\n".join(host_lines))
+
+    watches = await watch_repo.list_watches(("active",))
+    if watches:
+        extra = ["\n<b>🎯 Đang săn tin cho:</b>"]
+        for w in watches:
+            topic_str = (
+                f"Topic <code>{w.target_thread_id}</code>"
+                if w.target_thread_id is not None
+                else "Chưa bind Topic (fallback)"
+            )
+            extra.append(
+                f"  - <code>{html.escape(w.slug)}</code>: {html.escape(w.name)} ({topic_str})"
+            )
+        sections.append("\n".join(extra))
+    return "\n".join(sections)
+
+
+def _pct_str(used: int, limit: int) -> str:
+    if limit <= 0:
+        return "không giới hạn"
+    return f"{(used / limit) * 100:.1f}%"
+
+
+async def render_budget_status_html(
+    *,
+    settings: Settings,
+    settings_repo: SettingsRepository,
+    usage_repo: UsageRepository,
+) -> str:
+    """Render HTML summary of daily LLM token/request usage and budget caps."""
+    usage = await usage_repo.get_daily_summary()
+    budget = await usage_repo.get_effective_budget(settings, settings_repo)
+    tok_limit = budget["daily_token_limit"]
+    req_limit = budget["daily_request_limit"]
+    mode_val = str(budget["mode"]).upper()
+    bypass_note = (
+        " <i>(đã /budget resume hôm nay)</i>"
+        if budget.get("bypass_day") == usage["day_local"]
+        else ""
+    )
+    otel_state = (
+        f"BẬT → <code>{html.escape(settings.otel_project_name)}</code> "
+        f"(sample low-value {int(settings.otel_low_value_sample_rate * 100)}%)"
+        if settings.otel_enabled
+        else "TẮT"
+    )
+
+    lines = [
+        f"💳 <b>AI BUDGET &amp; TOKEN ({html.escape(usage['day_local'])}, UTC+7)</b>",
+        f"• <b>Chế độ:</b> <code>{html.escape(mode_val)}</code>{bypass_note}",
+        (
+            f"• <b>Tokens:</b> <b>{usage['total_tokens']:,}</b> / {tok_limit:,} "
+            f"({_pct_str(usage['total_tokens'], tok_limit)})"
+        ),
+        (
+            f"  └ in <code>{usage['input_tokens']:,}</code> | "
+            f"out <code>{usage['output_tokens']:,}</code> | "
+            f"cache <code>{usage['cache_read_tokens']:,}</code> | "
+            f"reason <code>{usage['reasoning_tokens']:,}</code>"
+        ),
+        (
+            f"• <b>Requests:</b> <b>{usage['requests']:,}</b> / {req_limit:,} "
+            f"({_pct_str(usage['requests'], req_limit)})"
+        ),
+        (
+            f"  └ ok <code>{usage['ok_requests']}</code> | "
+            f"lỗi <code>{usage['error_requests']}</code> "
+            f"(429/402: <code>{usage['rate_limit_requests']}</code>) | "
+            f"fallback <code>{usage['fallback_requests']}</code> | "
+            f"avg <code>{usage['avg_duration_ms']}ms</code>"
+        ),
+        f"• <b>Phoenix Tracing:</b> {otel_state}",
+    ]
+
+    if usage["by_host"]:
+        lines.append("\n<b>📡 Theo host / provider:</b>")
+        for item in usage["by_host"]:
+            lines.append(
+                f"  - <code>{html.escape(item['host'])}</code>: "
+                f"<b>{item['requests']:,}</b> req | "
+                f"<b>{item['total_tokens']:,}</b> tok | "
+                f"lỗi {item['error_requests']} (429/402: {item['rate_limit_requests']})"
+            )
+
+    if usage["by_model"]:
+        lines.append("\n<b>🤖 Theo model (top):</b>")
+        for item in usage["by_model"][:6]:
+            lines.append(
+                f"  - <code>{html.escape(item['model'])}</code> "
+                f"[{html.escape(item['host'])}]: "
+                f"{item['requests']:,} req | {item['total_tokens']:,} tok | "
+                f"lỗi {item['error_requests']}"
+            )
+
+    lines.append(
+        "\n<b>Lệnh nhanh:</b>\n"
+        "• <code>/budget recent [N]</code> — N lượt gọi gần nhất\n"
+        "• <code>/budget set tokens &lt;N&gt;</code> | <code>set requests &lt;N&gt;</code>\n"
+        "• <code>/budget mode block|warn|off</code>\n"
+        "• <code>/budget resume</code> — mở chạy tiếp hết hôm nay\n"
+        "• <code>/budget reset</code> — xóa bộ đếm ngày hôm nay"
+    )
+    return "\n".join(lines)
+
+
+async def render_budget_recent_html(
+    *,
+    usage_repo: UsageRepository,
+    limit: int = 10,
+) -> str:
+    """Render HTML list of the most recent LLM calls."""
+    calls = await usage_repo.get_recent_calls(limit=limit)
+    if not calls:
+        return "📭 Chưa có lượt gọi AI nào được ghi nhận."
+
+    lines = [f"🧾 <b>{len(calls)} lượt gọi AI gần nhất:</b>"]
+    for idx, call in enumerate(calls, start=1):
+        ts_raw = str(call.get("created_at") or "")
+        ts_short = ts_raw[11:19] if len(ts_raw) >= 19 else ts_raw
+        status = str(call.get("status") or "ok")
+        icon = "✅" if status == "ok" else ("⏳" if status == "rate_limit" else "❌")
+        code = call.get("status_code")
+        code_str = f" {code}" if code is not None else ""
+        fb_str = " [fb]" if call.get("is_fallback") else ""
+        score = call.get("relevance_score")
+        score_str = f" | score={score}" if score is not None else ""
+        model_str = html.escape(str(call.get("response_model") or call.get("model") or "?"))
+        host_str = html.escape(str(call.get("host") or "?"))
+        src_str = html.escape(str(call.get("source_name") or "-"))[:28]
+
+        line = (
+            f"{idx}. {icon} <code>{html.escape(ts_short)}</code> "
+            f"<code>{host_str}</code> / <code>{model_str}</code>{fb_str}{code_str} — "
+            f"<b>{int(call.get('total_tokens') or 0):,}</b> tok, "
+            f"{int(call.get('duration_ms') or 0)}ms{score_str} "
+            f"<i>({src_str})</i>"
         )
-        extra.append(
-            f"  - <code>{html.escape(w.slug)}</code>: {html.escape(w.name)} ({topic_str})"
-        )
-    return base + "\n".join(extra)
+        err_preview = str(call.get("error_preview") or "").strip()
+        if err_preview:
+            snippet = err_preview[:90] + ("..." if len(err_preview) > 90 else "")
+            line += f"\n   ↳ <code>{html.escape(snippet)}</code>"
+        lines.append(line)
+
+    text = "\n".join(lines)
+    if len(text) > 3950:
+        text = text[:3920].rsplit("\n", 1)[0] + "\n<i>... (đã rút gọn)</i>"
+    return text
 
 
 def render_watch_list_text(watches: list[WatchItemRecord]) -> str:

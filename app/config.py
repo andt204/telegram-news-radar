@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, field_validator
@@ -9,6 +10,18 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def clean_model_id(model: str) -> str:
+    """Strip UI thinking suffixes like '(medium)' from 9router model IDs."""
+    return re.sub(
+        r"\((?:low|medium|high|xhigh)\)$", "", model.strip(), flags=re.IGNORECASE
+    ).strip()
+
+
+def _split_csv_models(raw: str) -> list[str]:
+    """Split a comma-separated model string into non-empty stripped model names."""
+    return [part.strip() for part in (raw or "").split(",") if part.strip()]
 
 
 class Settings(BaseSettings):
@@ -34,6 +47,15 @@ class Settings(BaseSettings):
     ai_provider: Literal["gemini", "openai"] = "gemini"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash"
+    llm_base_url: str | None = None
+    llm_api_key: str = ""
+    llm_model: str = ""
+    llm_fallback_base_url: str | None = None
+    llm_fallback_api_key: str = ""
+    llm_fallback_model: str = ""
+    llm_fallback2_base_url: str | None = None
+    llm_fallback2_api_key: str = ""
+    llm_fallback2_model: str = ""
     openai_api_key: str = ""
     openai_base_url: str | None = None
     openai_model: str = "gpt-4o-mini"
@@ -54,6 +76,17 @@ class Settings(BaseSettings):
     ai_min_interval_sec: float = Field(default=6.5, ge=0.0, le=120.0)
     ai_quota_cooldown_sec: float = Field(default=600.0, ge=0.0, le=86400.0)
 
+    # Observability & AI Budget Control
+    otel_enabled: bool = True
+    otel_phoenix_endpoint: str = "http://127.0.0.1:6006/v1/traces"
+    otel_project_name: str = "telegram-news-radar"
+    otel_low_value_sample_rate: float = Field(default=0.15, ge=0.0, le=1.0)
+    otel_preview_max_chars: int = Field(default=800, ge=100, le=8000)
+    ai_budget_mode: Literal["block", "warn", "off"] = "block"
+    ai_daily_token_limit: int = Field(default=3_000_000, ge=0)
+    ai_daily_request_limit: int = Field(default=1500, ge=0)
+    ai_budget_warn_ratio: float = Field(default=0.8, ge=0.0, le=1.0)
+
     # Local Storage Paths
     database_path: str = "data/radar.db"
     seed_file_path: str = "data/seed_sources.yaml"
@@ -69,7 +102,13 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("openai_base_url", mode="before")
+    @field_validator(
+        "openai_base_url",
+        "llm_base_url",
+        "llm_fallback_base_url",
+        "llm_fallback2_base_url",
+        mode="before",
+    )
     @classmethod
     def _empty_url_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
@@ -105,6 +144,64 @@ class Settings(BaseSettings):
                 return []
             return [int(part.strip()) for part in cleaned.split(",") if part.strip()]
         return []
+
+    def iter_openai_endpoint_specs(
+        self, *, include_unkeyed: bool = False
+    ) -> list[tuple[str | None, str, str, str]]:
+        """Return deduplicated (base_url, api_key, model, label) tuples for OpenAI-compatible tiers."""
+        tiers: list[tuple[str | None, str, list[str], str]] = [
+            (
+                self.llm_base_url,
+                self.llm_api_key,
+                _split_csv_models(self.llm_model),
+                "xKiro/primary",
+            ),
+            (
+                self.llm_fallback_base_url,
+                self.llm_fallback_api_key,
+                _split_csv_models(self.llm_fallback_model),
+                "Synap402/fallback",
+            ),
+            (
+                self.llm_fallback2_base_url,
+                self.llm_fallback2_api_key,
+                _split_csv_models(self.llm_fallback2_model),
+                "OpenTyphoon/fallback2",
+            ),
+            (
+                self.openai_base_url,
+                self.openai_api_key,
+                [self.openai_model, *self.openai_fallback_models],
+                "OpenAI/9router",
+            ),
+        ]
+        results: list[tuple[str | None, str, str, str]] = []
+        seen_keys: set[str] = set()
+        for base_url, api_key, raw_models, label in tiers:
+            cleaned_url = base_url.strip().rstrip("/") if isinstance(base_url, str) and base_url.strip() else None
+            cleaned_key = api_key.strip()
+            if label != "OpenAI/9router" and not cleaned_url:
+                continue
+            if not cleaned_key and not include_unkeyed:
+                continue
+            for raw_model in raw_models:
+                cleaned_model = clean_model_id(raw_model)
+                if not cleaned_model:
+                    continue
+                dedup_key = f"{cleaned_url or 'openai'}::{cleaned_model}"
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                results.append((cleaned_url, cleaned_key, cleaned_model, label))
+        return results
+
+    def describe_openai_chain(self) -> tuple[str, int]:
+        """Return (primary_model_name, fallback_count) for the configured OpenAI-compatible chain."""
+        active = self.iter_openai_endpoint_specs(include_unkeyed=False)
+        specs = active or self.iter_openai_endpoint_specs(include_unkeyed=True)
+        if not specs:
+            return (clean_model_id(self.openai_model) or "unconfigured", 0)
+        return (specs[0][2], max(0, len(specs) - 1))
 
     @property
     def has_userbot_credentials(self) -> bool:
