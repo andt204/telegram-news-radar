@@ -28,6 +28,7 @@ from app.pipeline.ai_processor import (
     BudgetExceededError,
     OpenAIBackend,
     OpenAIEndpointSpec,
+    build_openai_endpoints,
 )
 from app.pipeline.worker import PipelineWorker
 from app.repositories.post_repo import PostRepository
@@ -51,6 +52,7 @@ def _build_synthetic_secrets() -> list[str]:
         "AI" + "zaSyFakeGeminiKeyValue1234567",
         "123456789:" + "AAHFakeBotTokenValue123456789012345",
         "https://alice:topsecretpass@proxy.example.com:8443/v1",
+        "kado" + "_live_fakekey1234567890abcd",
     ]
 
 
@@ -58,7 +60,8 @@ def test_redact_secrets_and_normalize_host():
     secrets = _build_synthetic_secrets()
     raw = (
         f"key={secrets[0]} rc={secrets[1]} gemini={secrets[2]} "
-        f"bot={secrets[3]} proxy={secrets[4]} Authorization: Bearer supersecrettoken999"
+        f"bot={secrets[3]} proxy={secrets[4]} kado={secrets[5]} "
+        "Authorization: Bearer supersecrettoken999"
     )
     redacted = redact_secrets(raw)
     for secret in secrets:
@@ -589,3 +592,159 @@ async def test_views_budget_and_dashboard_html(tmp_path: Path):
         assert "650" in recent_html
     finally:
         await db.close()
+
+
+async def test_kado_endpoint_labels_and_safety_identifier():
+    settings = Settings(
+        _env_file=None,
+        llm_base_url="https://api.xkiro.com/v1",
+        llm_model="cohere/command-a",
+        llm_api_key="xkiro-key",
+        llm_fallback_base_url="https://api.kado.so/v1",
+        llm_fallback_model="kado,kado-overflow",
+        llm_fallback_api_key="kado" + "_live_fakekey1234567890abcd",
+        openai_api_key="",
+    )
+    endpoints = build_openai_endpoints(settings)
+    assert [(ep.label, ep.model) for ep in endpoints] == [
+        ("xKiro/primary", "cohere/command-a"),
+        ("Kado/fallback", "kado"),
+        ("Kado/fallback", "kado-overflow"),
+    ]
+    assert endpoints[0].safety_identifier == ""
+    assert len(endpoints[1].safety_identifier) == 64
+    assert endpoints[1].safety_identifier == endpoints[2].safety_identifier
+
+    captured_calls: list[dict] = []
+
+    async def handler(**kwargs):
+        captured_calls.append(kwargs)
+        if kwargs["model"] == "cohere/command-a":
+            raise RuntimeError("503 upstream overloaded")
+        return SimpleNamespace(
+            model="kado",
+            usage=SimpleNamespace(prompt_tokens=210, completion_tokens=40, total_tokens=250),
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=(
+                            '{"is_spam_or_ad": false, "broad_category": "AI", '
+                            '"matched_watch_slugs": ["ai_plans"], "relevance_score": 8, '
+                            '"importance_score": 7, "match_reason": "Free quota", '
+                            '"title_vi": "API AI miễn phí", "summary_vi": "• Free 2M token", '
+                            '"deal_info": null, "tags": ["#AI"]}'
+                        )
+                    )
+                )
+            ],
+        )
+
+    backend = OpenAIBackend(
+        endpoints=endpoints,
+        client=_FakeOpenAIClient(handler),  # type: ignore[arg-type]
+    )
+    post = RawPost(
+        source_id=1,
+        source_type="rss",
+        source_name="Feed",
+        external_id="kado-test-1",
+        title="Free AI API",
+        content="2M tokens per day",
+    )
+    res = await backend.analyze(post, [])
+    assert res.relevance_score == 8
+    assert len(captured_calls) == 2
+    assert "extra_body" not in captured_calls[0]
+    assert captured_calls[1]["model"] == "kado"
+    assert captured_calls[1]["extra_body"] == {
+        "safety_identifier": endpoints[1].safety_identifier
+    }
+
+    custom_settings = Settings(
+        _env_file=None,
+        llm_base_url="https://api.kado.so/v1",
+        llm_model="kado",
+        llm_api_key="kado" + "_live_fakekey1234567890abcd",
+        llm_safety_identifier="custom-stable-hash-001",
+    )
+    custom_eps = build_openai_endpoints(custom_settings)
+    assert custom_eps[0].label == "Kado/primary"
+    assert custom_eps[0].safety_identifier == "custom-stable-hash-001"
+
+
+async def test_unified_9router_kado_safety_id_and_scoped_auth_fallback():
+    import httpx
+    from openai import AuthenticationError
+
+    settings = Settings(
+        _env_file=None,
+        openai_base_url="http://127.0.0.1:20128/v1",
+        openai_api_key="nr-test-key",
+        openai_model="xkiro/cohere/command-a",
+        openai_fallback_models="xkiro/qwen/qwen3.7-plus:free,kado/kado,kado/kado-overflow,opentyphoon/typhoon-v2.5-30b-a3b-instruct",
+    )
+    endpoints = build_openai_endpoints(settings)
+    assert [ep.model for ep in endpoints] == [
+        "xkiro/cohere/command-a",
+        "xkiro/qwen/qwen3.7-plus:free",
+        "kado/kado",
+        "kado/kado-overflow",
+        "opentyphoon/typhoon-v2.5-30b-a3b-instruct",
+    ]
+    assert endpoints[0].safety_identifier == ""
+    assert endpoints[1].safety_identifier == ""
+    assert len(endpoints[2].safety_identifier) == 64
+    assert len(endpoints[3].safety_identifier) == 64
+    assert endpoints[4].safety_identifier == ""
+
+    # xkiro/* shares one prefix scope; kado/* has its own scope on the same 9router URL/key
+    assert endpoints[0].auth_scope == endpoints[1].auth_scope
+    assert endpoints[0].auth_scope != endpoints[2].auth_scope
+
+    seen_calls: list[dict] = []
+
+    async def handler(**kwargs):
+        seen_calls.append(kwargs)
+        if kwargs["model"].startswith("xkiro/"):
+            req = httpx.Request("POST", "http://127.0.0.1:20128/v1/chat/completions")
+            resp = httpx.Response(401, request=req)
+            raise AuthenticationError("Bad upstream xKiro key", response=resp, body=None)
+        return SimpleNamespace(
+            model="kado",
+            usage=SimpleNamespace(prompt_tokens=180, completion_tokens=30, total_tokens=210),
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=(
+                            '{"is_spam_or_ad": false, "broad_category": "AI", '
+                            '"matched_watch_slugs": ["ai_plans"], "relevance_score": 8, '
+                            '"importance_score": 7, "match_reason": "9router kado fallback", '
+                            '"title_vi": "Tin qua 9router Kado", "summary_vi": "• OK", '
+                            '"deal_info": null, "tags": []}'
+                        )
+                    )
+                )
+            ],
+        )
+
+    backend = OpenAIBackend(
+        endpoints=endpoints,
+        client=_FakeOpenAIClient(handler),  # type: ignore[arg-type]
+        quota_cooldown_sec=600.0,
+    )
+    post = RawPost(
+        source_id=1,
+        source_type="rss",
+        source_name="Feed",
+        external_id="nr-kado-1",
+        title="Unified 9router test",
+        content="Testing scoped 401 skip and Kado extra_body through 9router.",
+    )
+    res = await backend.analyze(post, [])
+    assert res.title_vi == "Tin qua 9router Kado"
+    # Skipped xkiro/qwen/qwen3.7-plus:free after xkiro/cohere/command-a returned 401
+    assert [c["model"] for c in seen_calls] == ["xkiro/cohere/command-a", "kado/kado"]
+    assert "extra_body" not in seen_calls[0]
+    assert seen_calls[1]["extra_body"] == {
+        "safety_identifier": endpoints[2].safety_identifier
+    }

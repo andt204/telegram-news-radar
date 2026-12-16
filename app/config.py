@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 import re
 from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -22,6 +23,20 @@ def clean_model_id(model: str) -> str:
 def _split_csv_models(raw: str) -> list[str]:
     """Split a comma-separated model string into non-empty stripped model names."""
     return [part.strip() for part in (raw or "").split(",") if part.strip()]
+
+
+def is_kado_base_url(base_url: str | None) -> bool:
+    """Return True when ``base_url`` targets Kado's API host (requires ``safety_identifier``)."""
+    cleaned = (base_url or "").strip()
+    if not cleaned:
+        return False
+    host = (urlparse(cleaned if "://" in cleaned else f"https://{cleaned}").hostname or "").lower()
+    return host == "kado.so" or host.endswith(".kado.so")
+
+
+def needs_kado_safety_identifier(base_url: str | None, model: str) -> bool:
+    """Return True when calling Kado directly or via a 9router ``kado/*`` model ID."""
+    return is_kado_base_url(base_url) or clean_model_id(model).lower().startswith("kado/")
 
 
 class Settings(BaseSettings):
@@ -56,6 +71,7 @@ class Settings(BaseSettings):
     llm_fallback2_base_url: str | None = None
     llm_fallback2_api_key: str = ""
     llm_fallback2_model: str = ""
+    llm_safety_identifier: str = ""
     openai_api_key: str = ""
     openai_base_url: str | None = None
     openai_model: str = "gpt-4o-mini"
@@ -177,13 +193,19 @@ class Settings(BaseSettings):
         ]
         results: list[tuple[str | None, str, str, str]] = []
         seen_keys: set[str] = set()
-        for base_url, api_key, raw_models, label in tiers:
+        kado_labels = {
+            "xKiro/primary": "Kado/primary",
+            "Synap402/fallback": "Kado/fallback",
+            "OpenTyphoon/fallback2": "Kado/fallback2",
+        }
+        for base_url, api_key, raw_models, default_label in tiers:
             cleaned_url = base_url.strip().rstrip("/") if isinstance(base_url, str) and base_url.strip() else None
             cleaned_key = api_key.strip()
-            if label != "OpenAI/9router" and not cleaned_url:
+            if default_label != "OpenAI/9router" and not cleaned_url:
                 continue
             if not cleaned_key and not include_unkeyed:
                 continue
+            label = kado_labels[default_label] if (default_label in kado_labels and is_kado_base_url(cleaned_url)) else default_label
             for raw_model in raw_models:
                 cleaned_model = clean_model_id(raw_model)
                 if not cleaned_model:

@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import re
 import time
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from google import genai
 from google.genai import errors as genai_errors
@@ -23,7 +24,7 @@ from openai import (
     InternalServerError,
 )
 
-from app.config import Settings, clean_model_id
+from app.config import Settings, clean_model_id, needs_kado_safety_identifier
 from app.models.schemas import AIAnalysisResult, RawPost, WatchItemRecord
 from app.observability import (
     AttemptRecord,
@@ -476,6 +477,9 @@ class GeminiBackend:
         raise last_exc
 
 
+_DEFAULT_KADO_SAFETY_ID = hashlib.sha256(b"telegram-news-radar:kado:v1").hexdigest()
+
+
 @dataclass(frozen=True)
 class OpenAIEndpointSpec:
     """Single OpenAI-compatible endpoint + model slot in a failover chain."""
@@ -484,6 +488,7 @@ class OpenAIEndpointSpec:
     api_key: str
     model: str
     label: str = "OpenAI/9router"
+    safety_identifier: str = ""
 
     @property
     def normalized_base_url(self) -> str | None:
@@ -495,7 +500,9 @@ class OpenAIEndpointSpec:
         return f"{self.normalized_base_url or 'openai'}::{self.model}"
 
     @property
-    def auth_scope(self) -> tuple[str, str]:
+    def auth_scope(self) -> tuple[str, ...]:
+        if normalize_host(self.normalized_base_url) == "9router" and "/" in self.model:
+            return ("9router", self.model.split("/", 1)[0].lower(), self.api_key)
         return ((self.normalized_base_url or "openai").lower(), self.api_key)
 
 
@@ -533,8 +540,15 @@ def build_openai_endpoints(settings: Settings) -> list[OpenAIEndpointSpec]:
             "OPENAI_MODEL/OPENAI_FALLBACK_MODELS configured, skipping because OPENAI_API_KEY is empty."
         )
 
+    custom_sid = settings.llm_safety_identifier.strip() or _DEFAULT_KADO_SAFETY_ID
     return [
-        OpenAIEndpointSpec(base_url=base_url, api_key=api_key, model=model, label=label)
+        OpenAIEndpointSpec(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            label=label,
+            safety_identifier=(custom_sid if needs_kado_safety_identifier(base_url, model) else ""),
+        )
         for base_url, api_key, model, label in settings.iter_openai_endpoint_specs(
             include_unkeyed=False
         )
@@ -600,6 +614,14 @@ class OpenAIBackend:
                     api_key=cleaned_key,
                     model=cleaned_model,
                     label=spec.label,
+                    safety_identifier=(
+                        spec.safety_identifier.strip()
+                        or (
+                            _DEFAULT_KADO_SAFETY_ID
+                            if needs_kado_safety_identifier(spec.normalized_base_url, cleaned_model)
+                            else ""
+                        )
+                    ),
                 )
                 if normalized.key not in seen_keys:
                     seen_keys.add(normalized.key)
@@ -618,6 +640,11 @@ class OpenAIBackend:
                     api_key=api_key.strip(),
                     model=cleaned_model,
                     label="OpenAI/9router",
+                    safety_identifier=(
+                        _DEFAULT_KADO_SAFETY_ID
+                        if needs_kado_safety_identifier(base_url, cleaned_model)
+                        else ""
+                    ),
                 )
                 if normalized.key not in seen_keys:
                     seen_keys.add(normalized.key)
@@ -674,7 +701,7 @@ class OpenAIBackend:
 
         post_start_ns = time.time_ns()
         attempts: list[AttemptRecord] = []
-        failed_auth_scopes: set[tuple[str, str]] = set()
+        failed_auth_scopes: set[tuple[str, ...]] = set()
         has_multiple_auth_scopes = len({s.auth_scope for s in self._endpoints}) > 1
         last_exc: Exception | None = None
         for spec in self._active_endpoints():
@@ -688,17 +715,20 @@ class OpenAIBackend:
             usage_info: dict[str, int | str] = {}
             got_response = False
             try:
-                resp = await client.chat.completions.create(
-                    model=spec.model,
-                    messages=[
+                create_kwargs: dict[str, Any] = {
+                    "model": spec.model,
+                    "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
-                    response_format={"type": "json_object"},
-                    temperature=0.2,
-                    max_tokens=1536,
-                    timeout=30.0,
-                )
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0.2,
+                    "max_tokens": 1536,
+                    "timeout": 30.0,
+                }
+                if spec.safety_identifier:
+                    create_kwargs["extra_body"] = {"safety_identifier": spec.safety_identifier}
+                resp = await client.chat.completions.create(**create_kwargs)
                 got_response = True
                 usage_info = extract_openai_usage(resp)
                 raw_content = resp.choices[0].message.content or ""

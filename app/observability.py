@@ -51,6 +51,7 @@ _SECRET_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])("
     r"sk" + r"-[A-Za-z0-9_.\-]{10,}"
     r"|rc" + r"_live_[A-Za-z0-9_\-]{10,}"
+    r"|kado" + r"_live_[A-Za-z0-9_\-]{10,}"
     r"|AI" + r"za[A-Za-z0-9_\-]{15,}"
     r"|AQ" + r"\.Ab8[A-Za-z0-9_\-]{10,}"
     r"|1//" + r"0[A-Za-z0-9_\-]{10,}"
