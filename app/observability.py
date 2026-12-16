@@ -186,6 +186,7 @@ class RadarTracer:
         *,
         enabled: bool = True,
         endpoint: str = "http://127.0.0.1:6006/v1/traces",
+        api_key: str = "",
         project_name: str = "telegram-news-radar",
         low_value_sample_rate: float = 0.15,
         preview_max_chars: int = 800,
@@ -194,6 +195,7 @@ class RadarTracer:
     ) -> None:
         self.enabled = bool(enabled) and _OTEL_AVAILABLE
         self.endpoint = endpoint.strip()
+        self._api_key = (api_key or "").strip()
         self.project_name = project_name.strip() or "telegram-news-radar"
         self.low_value_sample_rate = max(0.0, min(1.0, float(low_value_sample_rate)))
         self.preview_max_chars = max(100, int(preview_max_chars))
@@ -217,7 +219,8 @@ class RadarTracer:
             if span_processor is not None:
                 provider.add_span_processor(span_processor)
             else:
-                exporter = OTLPSpanExporter(endpoint=self.endpoint, timeout=5)
+                headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
+                exporter = OTLPSpanExporter(endpoint=self.endpoint, headers=headers, timeout=5)
                 provider.add_span_processor(
                     BatchSpanProcessor(
                         exporter,
@@ -229,10 +232,11 @@ class RadarTracer:
             self._provider = provider
             self._tracer = provider.get_tracer("telegram-news-radar")
             logger.info(
-                "RadarTracer ready -> {} (project='{}', low_sample={:.0%})",
+                "RadarTracer ready -> {} (project='{}', low_sample={:.0%}, auth={})",
                 self.endpoint,
                 self.project_name,
                 self.low_value_sample_rate,
+                "yes" if self._api_key else "no",
             )
         except Exception as exc:
             logger.warning("RadarTracer init failed (fail-open, disabled): {}", exc)
@@ -245,6 +249,7 @@ class RadarTracer:
         return cls(
             enabled=settings.otel_enabled,
             endpoint=settings.otel_phoenix_endpoint,
+            api_key=settings.otel_phoenix_api_key,
             project_name=settings.otel_project_name,
             low_value_sample_rate=settings.otel_low_value_sample_rate,
             preview_max_chars=settings.otel_preview_max_chars,

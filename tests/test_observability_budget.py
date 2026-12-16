@@ -748,3 +748,68 @@ async def test_unified_9router_kado_safety_id_and_scoped_auth_fallback():
     assert seen_calls[1]["extra_body"] == {
         "safety_identifier": endpoints[2].safety_identifier
     }
+
+
+def test_radar_tracer_otlp_auth_header_and_jwt_redaction(monkeypatch):
+    calls: list[dict] = []
+
+    class _FakeExporter:
+        def __init__(self, *, endpoint, headers=None, timeout=5):
+            calls.append({"endpoint": endpoint, "headers": headers, "timeout": timeout})
+
+        def export(self, spans):
+            return None
+
+        def force_flush(self, timeout_millis=30000):
+            return True
+
+        def shutdown(self):
+            return None
+
+    monkeypatch.setattr("app.observability.OTLPSpanExporter", _FakeExporter)
+
+    tr_auth = RadarTracer(
+        enabled=True,
+        endpoint="http://127.0.0.1:6006/v1/traces",
+        api_key="  phx-test-token  ",
+    )
+    tr_auth.shutdown()
+
+    tr_anon = RadarTracer(
+        enabled=True,
+        endpoint="http://127.0.0.1:6006/v1/traces",
+        api_key="",
+    )
+    tr_anon.shutdown()
+
+    tr_cfg = RadarTracer.from_settings(
+        Settings(_env_file=None, otel_phoenix_api_key="tok123")
+    )
+    tr_cfg.shutdown()
+
+    assert calls == [
+        {
+            "endpoint": "http://127.0.0.1:6006/v1/traces",
+            "headers": {"Authorization": "Bearer phx-test-token"},
+            "timeout": 5,
+        },
+        {
+            "endpoint": "http://127.0.0.1:6006/v1/traces",
+            "headers": None,
+            "timeout": 5,
+        },
+        {
+            "endpoint": "http://127.0.0.1:6006/v1/traces",
+            "headers": {"Authorization": "Bearer tok123"},
+            "timeout": 5,
+        },
+    ]
+
+    synthetic_jwt = (
+        "ey" + "JhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwicm9sZSI6IlNZU1RFTSJ9."
+        "dGVzdHNpZ25hdHVyZTEyMzQ1Njc4OTAxMg"
+    )
+    redacted = redact_secrets(f"Authorization: Bearer {synthetic_jwt} token={synthetic_jwt}")
+    assert synthetic_jwt not in redacted
+    assert "<redacted>" in redacted

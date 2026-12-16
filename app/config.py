@@ -95,6 +95,7 @@ class Settings(BaseSettings):
     # Observability & AI Budget Control
     otel_enabled: bool = True
     otel_phoenix_endpoint: str = "http://127.0.0.1:6006/v1/traces"
+    otel_phoenix_api_key: str = ""
     otel_project_name: str = "telegram-news-radar"
     otel_low_value_sample_rate: float = Field(default=0.15, ge=0.0, le=1.0)
     otel_preview_max_chars: int = Field(default=800, ge=100, le=8000)
