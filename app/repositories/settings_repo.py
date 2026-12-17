@@ -1,7 +1,13 @@
 """Repository for runtime settings, topic bindings, and blocked keywords."""
 
+import json
+
 from app.models.database import Database, utc_now_iso
-from app.models.schemas import FilterMode
+from app.models.schemas import FilterMode, RuleMode
+
+SETTING_RULE_FILTER_MODE = "rule_filter_mode"
+SETTING_RULE_ALLOW_SOURCES = "rule_allow_sources"
+VALID_RULE_MODES: tuple[RuleMode, ...] = ("off", "shadow", "enforce")
 
 
 class SettingsRepository:
@@ -45,6 +51,58 @@ class SettingsRepository:
     async def set_threshold(self, score: int) -> None:
         clamped = max(1, min(10, int(score)))
         await self.set_setting("relevance_threshold", str(clamped))
+
+    async def get_rule_mode(self, default: RuleMode = "shadow") -> RuleMode:
+        value = (await self.get_setting(SETTING_RULE_FILTER_MODE, default)).strip().lower()
+        if value == "off":
+            return "off"
+        if value == "enforce":
+            return "enforce"
+        if value == "shadow":
+            return "shadow"
+        return default
+
+    async def set_rule_mode(self, mode: RuleMode) -> None:
+        if mode not in VALID_RULE_MODES:
+            raise ValueError(f"Unsupported rule mode: {mode}")
+        await self.set_setting(SETTING_RULE_FILTER_MODE, mode)
+
+    async def list_rule_allow_sources(self) -> list[str]:
+        raw = await self.get_setting(SETTING_RULE_ALLOW_SOURCES, "[]")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [str(item).strip().lower() for item in parsed if str(item).strip()]
+
+    async def add_rule_allow_source(self, pattern: str) -> bool:
+        cleaned = pattern.strip().lower()
+        if not cleaned:
+            return False
+        current = await self.list_rule_allow_sources()
+        if cleaned in current:
+            return False
+        current.append(cleaned)
+        current.sort()
+        await self.set_setting(
+            SETTING_RULE_ALLOW_SOURCES, json.dumps(current, ensure_ascii=False)
+        )
+        return True
+
+    async def remove_rule_allow_source(self, pattern: str) -> bool:
+        cleaned = pattern.strip().lower()
+        if not cleaned:
+            return False
+        current = await self.list_rule_allow_sources()
+        if cleaned not in current:
+            return False
+        updated = [item for item in current if item != cleaned]
+        await self.set_setting(
+            SETTING_RULE_ALLOW_SOURCES, json.dumps(updated, ensure_ascii=False)
+        )
+        return True
 
     async def get_topic_routes(self) -> dict[str, int | None]:
         cursor = await self.db.conn.execute(

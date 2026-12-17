@@ -21,7 +21,21 @@ _SKIP_EXTENSIONS = (
     ".mp4",
     ".mp3",
 )
-_SKIP_HOSTS = ("t.me", "telegram.me", "i.redd.it", "v.redd.it", "imgur.com")
+_SKIP_HOSTS = (
+    "t.me",
+    "telegram.me",
+    "i.redd.it",
+    "v.redd.it",
+    "imgur.com",
+    "facebook.com",
+    "fb.com",
+    "fb.me",
+    "linkedin.com",
+    "lnkd.in",
+    "x.com",
+    "twitter.com",
+    "news.google.com",
+)
 
 
 def html_to_clean_text(raw_html: str) -> str:

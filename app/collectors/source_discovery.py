@@ -3,6 +3,7 @@
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
+import feedparser
 import httpx
 
 _FEED_CONTENT_TYPES = (
@@ -30,6 +31,14 @@ def _looks_like_feed(content_type: str, body: str) -> bool:
     return "<rss" in head or "<feed" in head or "<rdf:rdf" in head
 
 
+def _extract_feed_title(body: str) -> str | None:
+    parsed = feedparser.parse(body)
+    feed = getattr(parsed, "feed", None)
+    title = (feed.get("title") if isinstance(feed, dict) else getattr(feed, "title", "")) or ""
+    cleaned = str(title).strip()
+    return cleaned or None
+
+
 async def discover_feed_url(
     url: str,
     client: httpx.AsyncClient,
@@ -39,13 +48,19 @@ async def discover_feed_url(
 
     Returns (feed_url, optional_site_title). Raises ValueError if no feed is found.
     """
-    resp = await client.get(url, follow_redirects=True, timeout=timeout)
+    parsed_input = urlparse(url)
+    eff_timeout = (
+        max(timeout, 35.0)
+        if (parsed_input.hostname or "").lower() in {"127.0.0.1", "localhost"}
+        else timeout
+    )
+    resp = await client.get(url, follow_redirects=True, timeout=eff_timeout)
     resp.raise_for_status()
     final_url = str(resp.url)
     content_type = resp.headers.get("content-type", "")
 
     if _looks_like_feed(content_type, resp.text):
-        return final_url, None
+        return final_url, _extract_feed_title(resp.text)
 
     soup = BeautifulSoup(resp.text, "html.parser")
     site_title = soup.title.string.strip() if soup.title and soup.title.string else None

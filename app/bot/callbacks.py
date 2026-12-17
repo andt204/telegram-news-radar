@@ -217,7 +217,8 @@ async def cb_dashboard(
                 "➕ <b>THÊM NGUỒN TIN MỚI</b>\n\n"
                 "• <b>Kênh Telegram:</b> <code>/source add @ten_kenh</code> (hoặc <b>Forward</b> 1 bài bất kỳ vào chat riêng với Bot)\n"
                 "• <b>Reddit (lọc sẵn):</b> <code>/source add r/vps+selfhosted | free OR promo</code>\n"
-                "• <b>Website / RSS:</b> <code>/source add https://lowendbox.com</code>"
+                "• <b>Website / RSS:</b> <code>/source add https://lowendbox.com</code>\n"
+                "• <b>Facebook / LinkedIn (qua RSSHub):</b> <code>/source add https://www.facebook.com/bloggiamgia.vn</code> hoặc <code>https://www.linkedin.com/company/huggingface</code>"
             )
             back_cb = "dash:nav:source"
         await _safe_edit(

@@ -42,6 +42,8 @@ from app.bot.views import (
     render_budget_status_html,
     render_dashboard_text,
     render_deal_hub_text,
+    render_rules_misses_html,
+    render_rules_status_html,
     render_source_list_text,
     render_status_text,
     render_topic_list_text,
@@ -52,7 +54,10 @@ from app.collectors.source_discovery import discover_feed_url
 from app.collectors.telegram_userbot import TelegramUserbot
 from app.config import Settings
 from app.repositories.post_repo import PostRepository
-from app.repositories.settings_repo import SettingsRepository
+from app.repositories.settings_repo import (
+    VALID_RULE_MODES,
+    SettingsRepository,
+)
 from app.repositories.source_repo import SourceRepository, parse_source_input
 from app.repositories.usage_repo import (
     SETTING_BUDGET_BYPASS_DAY,
@@ -73,6 +78,7 @@ BOT_COMMANDS = [
     BotCommand(command="deal", description="Mở Trung tâm Săn Sale & Deal trực quan"),
     BotCommand(command="status", description="Xem trạng thái hệ thống & thống kê 24h"),
     BotCommand(command="budget", description="Xem & chỉnh giới hạn token/request AI trong ngày"),
+    BotCommand(command="rules", description="Xem & chỉnh bộ lọc rule trước AI (shadow | enforce | off)"),
     BotCommand(command="watch", description="Quản lý nhu cầu săn tin (list | add Tên|Mô tả | del)"),
     BotCommand(command="source", description="Quản lý nguồn tin (list | add @kênh/URL | import | sync_tg)"),
     BotCommand(command="mode", description="Đổi chế độ lọc: /mode strict hoặc /mode broad"),
@@ -255,6 +261,7 @@ async def cmd_help(message: Message, settings: Settings) -> None:
         "• /source sync_tg — Chọn nhanh từ các kênh Userbot đã tham gia\n"
         "• <i>Mẹo:</i> Forward 1 bài từ kênh bất kỳ vào đây để theo dõi 1 chạm!\n\n"
         "<b>4. Khác:</b>\n"
+        "• /rules — Xem thống kê &amp; chỉnh Pre-AI Rule Filter (shadow | enforce | off)\n"
         "• /budget — Xem/chỉnh giới hạn token/request AI trong ngày\n"
         "• /block list | add &lt;từ&gt; | del &lt;từ&gt;\n"
         "• /digest — Gửi ngay bản tin tổng hợp cuối ngày"
@@ -403,6 +410,104 @@ async def cmd_budget(
         "• <code>/budget set tokens &lt;N&gt;</code> | <code>requests &lt;N&gt;</code>\n"
         "• <code>/budget mode block|warn|off</code>\n"
         "• <code>/budget resume</code> | <code>/budget reset</code>",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+@admin_router.message(Command("rules"))
+async def cmd_rules(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+    settings_repo: SettingsRepository,
+    post_repo: PostRepository,
+) -> None:
+    if not await _require_admin(message, settings):
+        return
+    await state.clear()
+
+    raw_args = (message.text or "").split()[1:]
+    sub = raw_args[0].lower() if raw_args else "status"
+
+    if sub in ("", "status"):
+        text = await render_rules_status_html(
+            settings=settings,
+            settings_repo=settings_repo,
+            post_repo=post_repo,
+        )
+        await message.reply(text, parse_mode=ParseMode.HTML)
+        return
+
+    if sub == "mode" and len(raw_args) >= 2:
+        new_mode = raw_args[1].lower()
+        if new_mode not in VALID_RULE_MODES:
+            await message.reply(
+                "❌ Mode hợp lệ: <code>shadow</code> | <code>enforce</code> | <code>off</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await settings_repo.set_rule_mode(new_mode)  # type: ignore[arg-type]
+        await message.reply(
+            f"✅ Đã chuyển Pre-AI Rule Filter sang <code>{new_mode.upper()}</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if sub == "misses":
+        limit = 10
+        if len(raw_args) >= 2:
+            try:
+                limit = max(1, min(30, int(raw_args[1])))
+            except ValueError:
+                await message.reply(
+                    "❌ Số lượng phải là số nguyên (1-30). VD: <code>/rules misses 10</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+        threshold = await settings_repo.get_threshold()
+        text = await render_rules_misses_html(
+            post_repo=post_repo, limit=limit, min_score=threshold
+        )
+        await message.reply(text, parse_mode=ParseMode.HTML)
+        return
+
+    if sub == "allow":
+        allow_sub = raw_args[1].lower() if len(raw_args) >= 2 else "list"
+        if allow_sub == "list":
+            items = await settings_repo.list_rule_allow_sources()
+            if not items:
+                await message.reply("Allowlist nguồn rule filter đang trống.")
+                return
+            rows = "\n".join(f"• <code>{html.escape(x)}</code>" for x in items)
+            await message.reply(
+                f"✅ <b>ALLOWLIST NGUỒN RULE FILTER:</b>\n{rows}",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        pattern = " ".join(raw_args[2:]).strip()
+        if allow_sub == "add" and pattern:
+            added = await settings_repo.add_rule_allow_source(pattern)
+            await message.reply(
+                "✅ Đã thêm pattern nguồn fast-pass."
+                if added
+                else "ℹ️ Pattern đã tồn tại hoặc không hợp lệ."
+            )
+            return
+        if allow_sub == "del" and pattern:
+            removed = await settings_repo.remove_rule_allow_source(pattern)
+            await message.reply(
+                "🗑 Đã xóa pattern khỏi allowlist."
+                if removed
+                else "❌ Không tìm thấy pattern đó trong allowlist."
+            )
+            return
+
+    await message.reply(
+        "❓ Cú pháp:\n"
+        "• <code>/rules</code> hoặc <code>/rules status</code>\n"
+        "• <code>/rules mode shadow|enforce|off</code>\n"
+        "• <code>/rules misses [N]</code>\n"
+        "• <code>/rules allow list|add &lt;pattern&gt;|del &lt;pattern&gt;</code>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -839,12 +944,24 @@ async def cmd_source(
             if not clean_line or clean_line.startswith("#"):
                 continue
             try:
-                parsed = parse_source_input(clean_line)
+                parsed = parse_source_input(
+                    clean_line, rsshub_base_url=settings.rsshub_base_url
+                )
                 ident, title = parsed.identifier, parsed.title
                 if parsed.source_type == "rss":
                     ident, site_title = await discover_feed_url(ident, http_client)
                     title = site_title or title
-                _, created = await source_repo.add_source(parsed.source_type, ident, title=title)
+                poll_interval = (
+                    30
+                    if "/facebook/" in ident
+                    else (60 if "/linkedin/" in ident else settings.default_poll_interval_min)
+                )
+                _, created = await source_repo.add_source(
+                    parsed.source_type,
+                    ident,
+                    title=title,
+                    poll_interval_min=poll_interval,
+                )
                 if created:
                     added += 1
                 else:
@@ -861,7 +978,9 @@ async def cmd_source(
     if raw.lower().startswith("add "):
         arg = raw[4:].strip()
         try:
-            parsed = parse_source_input(arg)
+            parsed = parse_source_input(
+                arg, rsshub_base_url=settings.rsshub_base_url
+            )
         except ValueError as exc:
             await message.reply(f"❌ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
             return
@@ -885,8 +1004,13 @@ async def cmd_source(
             else:
                 extra_note = f"\n⚠️ <i>{html.escape(joined_title)}</i>"
 
+        poll_interval = (
+            30
+            if "/facebook/" in ident
+            else (60 if "/linkedin/" in ident else settings.default_poll_interval_min)
+        )
         record, created = await source_repo.add_source(
-            parsed.source_type, ident, title=title, poll_interval_min=settings.default_poll_interval_min
+            parsed.source_type, ident, title=title, poll_interval_min=poll_interval
         )
         status_msg = "Đã thêm nguồn mới" if created else "Nguồn này đã tồn tại (đã bật lại)"
         cold_note = (

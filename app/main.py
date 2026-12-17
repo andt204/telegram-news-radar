@@ -105,6 +105,8 @@ async def run_app() -> None:
         publisher=publisher,
         tmp_media_dir=settings.tmp_media_dir,
         http_client=http_client,
+        tracer=tracer,
+        default_rule_mode=settings.rule_filter_mode,
     )
 
     dp = Dispatcher()

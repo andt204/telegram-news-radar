@@ -43,16 +43,66 @@ def _entry_external_id(entry) -> str:
     return str(raw_id).strip()[:500]
 
 
+_ENTRY_SKIP_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg")
+
+
+def _normalize_entry_href(raw_href: str) -> str:
+    """Clean outbound hrefs and unwrap l.facebook.com/l.php redirects."""
+    href = (raw_href or "").strip()
+    if not href.startswith(("http://", "https://")):
+        return ""
+    parsed = urlparse(href)
+    host = (parsed.hostname or "").lower()
+    if host in {"l.facebook.com", "lm.facebook.com"} and parsed.path.rstrip("/") == "/l.php":
+        target = parse_qs(parsed.query).get("u", [""])[0].strip()
+        if not target.startswith(("http://", "https://")):
+            return ""
+        href = target
+        parsed = urlparse(href)
+        host = (parsed.hostname or "").lower()
+    path_lower = parsed.path.lower()
+    if (host == "facebook.com" or host.endswith(".facebook.com")) and (
+        path_lower.startswith("/hashtag") or path_lower.startswith("/photo")
+    ):
+        return ""
+    if path_lower.endswith(_ENTRY_SKIP_IMAGE_EXTS):
+        return ""
+    return href
+
+
 def _extract_entry_text(entry) -> str:
     contents = entry.get("content") or []
+    raw_html_blocks: list[str] = []
     parts: list[str] = []
     for block in contents:
         val = block.get("value") if isinstance(block, dict) else getattr(block, "value", "")
         if val:
-            parts.append(html_to_clean_text(str(val)))
+            raw_str = str(val)
+            raw_html_blocks.append(raw_str)
+            parts.append(html_to_clean_text(raw_str))
     if not parts and entry.get("summary"):
-        parts.append(html_to_clean_text(str(entry.get("summary"))))
-    return "\n\n".join(p for p in parts if p).strip()
+        raw_str = str(entry.get("summary"))
+        raw_html_blocks.append(raw_str)
+        parts.append(html_to_clean_text(raw_str))
+
+    body_text = "\n\n".join(p for p in parts if p).strip()
+    extra_links: list[str] = []
+    for raw_html in raw_html_blocks:
+        if len(extra_links) >= 5:
+            break
+        soup = BeautifulSoup(raw_html, "html.parser")
+        for anchor in soup.find_all("a", href=True):
+            href = _normalize_entry_href(str(anchor["href"]))
+            if not href or href in body_text or href in extra_links:
+                continue
+            extra_links.append(href)
+            if len(extra_links) >= 5:
+                break
+
+    if extra_links:
+        link_block = "\n".join(extra_links)
+        return f"{body_text}\n{link_block}".strip()
+    return body_text
 
 
 def _is_reddit_source(source: SourceRecord) -> bool:
@@ -195,11 +245,18 @@ class FeedPoller:
         if is_reddit:
             await self._respect_reddit_rate_limit()
 
+        parsed_src_url = urlparse(source.identifier)
+        rsshub_base = (self.settings.rsshub_base_url or "").strip().rstrip("/").lower()
+        is_rsshub = (parsed_src_url.hostname or "").lower() in {"127.0.0.1", "localhost"} or (
+            bool(rsshub_base) and source.identifier.strip().lower().startswith(rsshub_base)
+        )
+        req_timeout = 12.0 if is_reddit else (45.0 if is_rsshub else 30.0)
+
         try:
             resp = await client.get(
                 source.identifier,
                 headers=headers,
-                timeout=12.0 if is_reddit else 30.0,
+                timeout=req_timeout,
             )
             if resp.status_code == 304:
                 await self.source_repo.update_poll_state(source.id, error=None)

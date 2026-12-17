@@ -11,15 +11,55 @@ services:
       - ./logs:/app/logs
 
   # Tùy chọn mở rộng: bật RSSHub để tạo RSS cho các web/mạng xã hội chưa có sẵn RSS.
-  # Chạy kèm bằng lệnh: docker compose --profile rsshub up -d
+  # Chạy kèm bằng lệnh: docker compose --profile rsshub up -d rsshub-redis rsshub
+  rsshub-redis:
+    image: redis:alpine
+    container_name: telegram-news-rsshub-redis
+    restart: unless-stopped
+    profiles:
+      - rsshub
+    volumes:
+      - rsshub-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 5s
+
   rsshub:
-    image: diygod/rsshub:latest
+    image: diygod/rsshub:chromium-bundled
     container_name: telegram-news-rsshub
     restart: unless-stopped
     profiles:
       - rsshub
+    shm_size: "512m"
     ports:
-      - "1200:1200"
+      - "127.0.0.1:1200:1200"
     environment:
       NODE_ENV: production
-      CACHE_TYPE: memory
+      TZ: Asia/Ho_Chi_Minh
+      CACHE_TYPE: redis
+      REDIS_URL: "redis://rsshub-redis:6379/"
+      CACHE_EXPIRE: "1800"
+      CACHE_CONTENT_EXPIRE: "86400"
+      REQUEST_TIMEOUT: "30000"
+      FACEBOOK_COOKIE: "${FACEBOOK_COOKIE:-}"
+    depends_on:
+      rsshub-redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:1200/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  rsshub-redis-data:

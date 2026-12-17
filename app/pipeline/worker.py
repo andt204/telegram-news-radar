@@ -9,10 +9,12 @@ import httpx
 from loguru import logger
 
 from app.collectors.content_extractor import maybe_enrich_full_text
-from app.models.schemas import AIAnalysisResult, RawPost, WatchItemRecord
+from app.models.schemas import AIAnalysisResult, RawPost, RuleMode, WatchItemRecord
+from app.observability import RadarTracer
 from app.pipeline.ai_processor import AIAnalyzerProtocol, BudgetExceededError
 from app.pipeline.deduplicator import check_post_filter
-from app.pipeline.router import decide_routing
+from app.pipeline.router import decide_routing, is_open_preferred_source_topic
+from app.pipeline.rule_filter import evaluate_rule_filter
 from app.repositories.post_repo import PostRepository
 from app.repositories.settings_repo import SettingsRepository
 from app.repositories.watch_repo import WatchRepository
@@ -49,6 +51,8 @@ class PipelineWorker:
         publisher: PublisherProtocol,
         tmp_media_dir: str = "data/tmp_media",
         http_client: httpx.AsyncClient | None = None,
+        tracer: RadarTracer | None = None,
+        default_rule_mode: RuleMode = "shadow",
     ) -> None:
         self.queue = queue
         self.post_repo = post_repo
@@ -58,6 +62,8 @@ class PipelineWorker:
         self.publisher = publisher
         self.tmp_media_dir = Path(tmp_media_dir).resolve()
         self._http_client = http_client
+        self.tracer = tracer
+        self.default_rule_mode: RuleMode = default_rule_mode
 
     async def run(self, worker_id: int = 1) -> None:
         """Continuously process queued RawPost items until cancelled."""
@@ -127,15 +133,83 @@ class PipelineWorker:
                     )
                 return "dropped"
 
+            watches = await self.watch_repo.list_watches(("active", "digest_only"))
+            watch_by_slug = {w.slug: w for w in watches}
+            mode = await self.settings_repo.get_mode()
+            category_routes = await self.settings_repo.get_all_topic_threads()
+            disabled_categories = await self.settings_repo.get_disabled_categories()
+            rule_mode = await self.settings_repo.get_rule_mode(default=self.default_rule_mode)
+            allow_sources = await self.settings_repo.list_rule_allow_sources()
+            is_open_pref = is_open_preferred_source_topic(
+                raw_post.preferred_thread_id,
+                watch_by_slug,
+                category_routes,
+                disabled_categories,
+            )
+
+            rule_decision = evaluate_rule_filter(
+                post=raw_post,
+                watches=watches,
+                mode=rule_mode,
+                filter_mode=mode,
+                allow_sources=allow_sources,
+                is_open_preferred_topic=is_open_pref,
+                title_override=dedup.clean_title,
+            )
+
+            if rule_decision.action == "drop":
+                await self.post_repo.save_post(
+                    source_id=raw_post.source_id,
+                    external_id=raw_post.external_id,
+                    raw_url=raw_post.url,
+                    canonical_url=dedup.canonical_url,
+                    title_hash=dedup.title_hash,
+                    raw_title=dedup.clean_title,
+                    title_vi="",
+                    summary_vi="",
+                    broad_category="Other",
+                    matched_watch_slugs=[],
+                    relevance_score=0,
+                    importance_score=0,
+                    delivery_status="dropped",
+                    rule_action=rule_decision.action,
+                    rule_reason=rule_decision.reason,
+                    rule_stage=rule_decision.stage,
+                    upsert=raw_post.force_reprocess,
+                )
+                if self.tracer is not None:
+                    self.tracer.emit_rule_drop_trace(
+                        raw_post, rule_decision, mode=rule_mode
+                    )
+                logger.debug(
+                    "Rule dropped '{}' from {}: [{}] {}",
+                    dedup.clean_title[:60],
+                    raw_post.source_name,
+                    rule_decision.stage,
+                    rule_decision.reason,
+                )
+                if raw_post.notify_chat_id and hasattr(self.publisher, "notify_admin"):
+                    await self.publisher.notify_admin(  # type: ignore[attr-defined]
+                        raw_post.notify_chat_id,
+                        f"ℹ️ Bài test từ <b>{html.escape(raw_post.source_name)}</b> bị lọc rule ({html.escape(rule_decision.reason)}).",
+                    )
+                return "dropped"
+
             enriched_content = await maybe_enrich_full_text(
                 raw_post.url,
                 raw_post.content,
                 client=self._http_client,
             )
-            enriched_post = raw_post.model_copy(update={"content": enriched_content})
+            enriched_post = raw_post.model_copy(
+                update={
+                    "content": enriched_content,
+                    "rule_mode": rule_mode,
+                    "rule_action": rule_decision.action,
+                    "rule_reason": rule_decision.reason,
+                    "rule_stage": rule_decision.stage,
+                }
+            )
 
-            watches = await self.watch_repo.list_watches(("active", "digest_only"))
-            watch_by_slug = {w.slug: w for w in watches}
             try:
                 analysis = await self.ai_processor.analyze(enriched_post, watches)
             except BudgetExceededError as exc:
@@ -152,10 +226,7 @@ class PipelineWorker:
                     )
                 return "budget_blocked"
 
-            mode = await self.settings_repo.get_mode()
             threshold = await self.settings_repo.get_threshold()
-            category_routes = await self.settings_repo.get_all_topic_threads()
-            disabled_categories = await self.settings_repo.get_disabled_categories()
 
             routing = decide_routing(
                 analysis=analysis,
@@ -184,6 +255,9 @@ class PipelineWorker:
                 relevance_score=analysis.relevance_score,
                 importance_score=analysis.importance_score,
                 delivery_status=initial_status,
+                rule_action=rule_decision.action,
+                rule_reason=rule_decision.reason,
+                rule_stage=rule_decision.stage,
                 upsert=raw_post.force_reprocess,
             )
             if post_id is None:

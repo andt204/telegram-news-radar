@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import re
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 from app.models.database import Database, utc_now_iso
 from app.models.schemas import SourceRecord, SourceType
@@ -11,6 +11,73 @@ _TG_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{3,31}$")
 _REDDIT_SHORTHAND_RE = re.compile(
     r"^(?:https?://(?:www\.|old\.)?reddit\.com)?/?r/([A-Za-z0-9_+]+)(?:/(?:new|hot|top))?(?:\.rss|/)?(?:\?q=([^\s]+))?$"
 )
+_FB_RESERVED_PATHS = frozenset(
+    {
+        "watch",
+        "reel",
+        "reels",
+        "events",
+        "marketplace",
+        "login",
+        "sharer",
+        "share",
+        "photo",
+        "photos",
+        "posts",
+        "story.php",
+        "permalink.php",
+        "profile.php",
+        "groups",
+        "search",
+        "gaming",
+        "notifications",
+        "messages",
+        "friends",
+        "bookmarks",
+        "pages",
+        "help",
+        "privacy",
+        "policies",
+    }
+)
+
+
+def _map_social_url_to_rsshub(url: str, rsshub_base_url: str) -> "ParsedSource | None":
+    """Translate public Facebook/LinkedIn URLs into local RSSHub feed routes when configured."""
+    base = (rsshub_base_url or "").strip().rstrip("/")
+    if not base:
+        return None
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    for prefix in ("www.", "m.", "mobile.", "web."):
+        if host.startswith(prefix):
+            host = host[len(prefix) :]
+
+    segs = [s for s in parsed.path.split("/") if s]
+    if host in {"facebook.com", "fb.com"}:
+        if len(segs) >= 2 and segs[0].lower() == "groups":
+            group_id = segs[1]
+            return ParsedSource("rss", f"{base}/facebook/group/{group_id}", f"FB Group: {group_id}")
+        if segs and segs[0].lower() == "profile.php":
+            uid = parse_qs(parsed.query).get("id", [""])[0].strip()
+            if uid.isdigit():
+                return ParsedSource("rss", f"{base}/facebook/page/{uid}", f"FB Page: {uid}")
+        if len(segs) >= 3 and segs[0].lower() == "people" and segs[2].isdigit():
+            return ParsedSource("rss", f"{base}/facebook/page/{segs[2]}", f"FB Page: {segs[1]}")
+        if len(segs) >= 1 and segs[0].lower() not in _FB_RESERVED_PATHS:
+            page_id = segs[0]
+            return ParsedSource("rss", f"{base}/facebook/page/{page_id}", f"FB Page: {page_id}")
+
+    if host == "linkedin.com":
+        if len(segs) >= 2 and segs[0].lower() == "company":
+            company_id = segs[1]
+            return ParsedSource(
+                "rss",
+                f"{base}/linkedin/company/{company_id}/posts",
+                f"LinkedIn: {company_id}",
+            )
+
+    return None
 
 
 @dataclass(slots=True)
@@ -22,12 +89,13 @@ class ParsedSource:
     title: str
 
 
-def parse_source_input(raw_input: str) -> ParsedSource:
-    """Detect Telegram channel, Reddit subreddit/search, or RSS/Website URL.
+def parse_source_input(raw_input: str, rsshub_base_url: str = "") -> ParsedSource:
+    """Detect Telegram channel, Reddit subreddit/search, social URL via RSSHub, or RSS/Website URL.
 
     Supported formats:
     - Telegram: `@channel`, `https://t.me/channel`, `t.me/channel`, `-1001234567890`
     - Reddit: `r/vps`, `r/vps+selfhosted | free OR promo`, `https://reddit.com/r/vps/`
+    - Facebook / LinkedIn (when RSSHub configured): `https://www.facebook.com/<page>`, `https://www.facebook.com/groups/<id>`, `https://www.linkedin.com/company/<id>`
     - RSS / Web: `https://lowendbox.com/feed/`, `https://lowendbox.com`
     """
     text = raw_input.strip()
@@ -94,16 +162,23 @@ def parse_source_input(raw_input: str) -> ParsedSource:
         rss_url = f"https://www.reddit.com/r/{subs}/new/.rss"
         return ParsedSource("reddit", rss_url, f"r/{subs}")
 
-    # General HTTP(S) RSS or Website URL
+    # General HTTP(S) RSS or Website URL (mapping social URLs to RSSHub when configured)
     if text.startswith(("http://", "https://")):
+        mapped = _map_social_url_to_rsshub(text, rsshub_base_url)
+        if mapped is not None:
+            return mapped
         parsed = urlparse(text)
-        if not parsed.netloc or "." not in parsed.netloc:
+        host = (parsed.hostname or "").lower()
+        if not parsed.netloc or ("." not in parsed.netloc and host != "localhost"):
             raise ValueError(f"URL khong hop le: {text}")
         return ParsedSource("rss", text, parsed.netloc)
 
-    # Bare domain without scheme (e.g., lowendbox.com/feed/)
+    # Bare domain without scheme (e.g., lowendbox.com/feed/ or m.facebook.com/page)
     if " " not in text and "." in text and not text.startswith("."):
         candidate = f"https://{text}"
+        mapped = _map_social_url_to_rsshub(candidate, rsshub_base_url)
+        if mapped is not None:
+            return mapped
         parsed = urlparse(candidate)
         if parsed.netloc and "." in parsed.netloc:
             return ParsedSource("rss", candidate, parsed.netloc)

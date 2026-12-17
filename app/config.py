@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     # Filter & Scheduler defaults
     default_filter_mode: Literal["strict", "broad"] = "strict"
     default_relevance_threshold: int = Field(default=7, ge=1, le=10)
+    rule_filter_mode: Literal["off", "shadow", "enforce"] = "shadow"
     digest_hour: int = Field(default=21, ge=0, le=23)
     digest_minute: int = Field(default=0, ge=0, le=59)
     timezone: str = "Asia/Ho_Chi_Minh"
@@ -91,6 +92,7 @@ class Settings(BaseSettings):
     worker_concurrency: int = Field(default=1, ge=1, le=8)
     ai_min_interval_sec: float = Field(default=6.5, ge=0.0, le=120.0)
     ai_quota_cooldown_sec: float = Field(default=600.0, ge=0.0, le=86400.0)
+    rsshub_base_url: str = ""
 
     # Observability & AI Budget Control
     otel_enabled: bool = True
@@ -131,6 +133,13 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("rsshub_base_url", mode="before")
+    @classmethod
+    def _normalize_rsshub_url(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        return str(value).strip().rstrip("/")
 
     @field_validator("openai_fallback_models", mode="before")
     @classmethod

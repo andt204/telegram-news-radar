@@ -7,6 +7,7 @@ from app.bot.topic_provisioner import CATEGORY_TOPIC_NAMES
 from app.collectors.telegram_userbot import TelegramUserbot
 from app.config import Settings
 from app.models.schemas import SourceRecord, WatchItemRecord
+from app.pipeline.rule_filter import DEFAULT_FAST_PASS_SOURCES
 from app.repositories.post_repo import PostRepository
 from app.repositories.settings_repo import SettingsRepository
 from app.repositories.source_repo import SourceRepository
@@ -36,6 +37,8 @@ async def render_dashboard_text(
     watches = await watch_repo.list_watches()
     sources = await source_repo.list_sources()
     stats = await post_repo.get_stats_24h()
+    rule_mode = await settings_repo.get_rule_mode(default=settings.rule_filter_mode)
+    rule_stats = await post_repo.get_rule_stats(hours=24, min_score=threshold)
 
     active_watches = [w for w in watches if w.status == "active"]
     enabled_sources = [s for s in sources if s.enabled]
@@ -71,6 +74,18 @@ async def render_dashboard_text(
             f"• <b>24h qua:</b> Gửi <b>{stats.get('sent', 0)}</b> | "
             f"Digest <b>{stats.get('queued_digest', 0)}</b> | "
             f"Lọc bỏ <b>{stats.get('dropped', 0)}</b>"
+        ),
+        (
+            f"• <b>Rule Filter:</b> <code>{html.escape(rule_mode.upper())}</code>"
+            + (
+                f" (24h: lọc thử <b>{rule_stats['shadow_dropped']}</b>/{rule_stats['total']}, sót <b>{rule_stats['shadow_misses']}</b>)"
+                if rule_mode == "shadow"
+                else (
+                    f" (24h: chặn <b>{rule_stats['dropped']}</b>/{rule_stats['total']} trước AI)"
+                    if rule_mode == "enforce"
+                    else ""
+                )
+            )
         ),
     ]
     if usage_repo is not None:
@@ -476,3 +491,103 @@ def render_topic_sources_text(
         for s in bound[:10]:
             lines.append(f"  ⭐ {html.escape(s.title)}")
     return "\n".join(lines)
+
+
+def _fmt_rule_window(label: str, st: dict) -> list[str]:
+    tot = int(st.get("total") or 0)
+    dropped = int(st.get("dropped") or 0)
+    sh_dropped = int(st.get("shadow_dropped") or 0)
+    filtered = dropped + sh_dropped
+    drop_pct = (filtered / tot * 100.0) if tot > 0 else 0.0
+    hv = int(st.get("high_value_total") or 0)
+    misses = int(st.get("shadow_misses") or 0)
+    recall_str = f"{max(0.0, (1.0 - misses / hv) * 100.0):.1f}%" if hv > 0 else "N/A"
+    return [
+        f"• <b>{html.escape(label)}:</b> <b>{tot:,}</b> bài đánh giá | "
+        f"qua AI thẳng: <b>{int(st.get('passed') or 0):,}</b> | "
+        f"rule gắn cờ: <b>{filtered:,}</b> ({drop_pct:.1f}%)",
+        f"  └ chặn thật: <code>{dropped:,}</code> | shadow: <code>{sh_dropped:,}</code> | "
+        f"sót bài hay (misses): <code>{misses}</code> (Recall: <code>{recall_str}</code>)",
+    ]
+
+
+async def render_rules_status_html(
+    *,
+    settings: Settings,
+    settings_repo: SettingsRepository,
+    post_repo: PostRepository,
+) -> str:
+    """Render HTML summary of Pre-AI Rule Filter mode, hit rates, and shadow misses."""
+    rule_mode = await settings_repo.get_rule_mode(default=settings.rule_filter_mode)
+    threshold = await settings_repo.get_threshold()
+    allow_sources = await settings_repo.list_rule_allow_sources()
+    s24 = await post_repo.get_rule_stats(hours=24, min_score=threshold)
+    s7d = await post_repo.get_rule_stats(hours=168, min_score=threshold)
+
+    mode_desc = {
+        "shadow": "Chạy song song để đo lọc bỏ &amp; Recall, chưa chặn AI",
+        "enforce": "Chặn hẳn bài rác/ngoài Watchlist trước khi gọi AI",
+        "off": "Tạm tắt bộ lọc rule trước AI",
+    }.get(rule_mode, rule_mode)
+
+    lines = [
+        "🛡 <b>PRE-AI RULE FILTER (ĐA NGÔN NGỮ VI/EN/ZH)</b>",
+        f"• <b>Chế độ:</b> <code>{html.escape(rule_mode.upper())}</code> — <i>{mode_desc}</i>",
+        "",
+        *_fmt_rule_window("24h qua", s24),
+        *_fmt_rule_window("7 ngày qua", s7d),
+    ]
+
+    if s7d.get("by_reason"):
+        lines.append("\n<b>📉 Lý do lọc nhiều nhất (7 ngày):</b>")
+        for r in s7d["by_reason"]:
+            lines.append(
+                f"  - <code>{html.escape(str(r.get('rule_reason') or '-'))}</code> "
+                f"[{html.escape(str(r.get('rule_action') or '-'))}]: <b>{int(r.get('cnt') or 0):,}</b>"
+            )
+
+    fast_builtin = ", ".join(f"<code>{html.escape(x)}</code>" for x in DEFAULT_FAST_PASS_SOURCES)
+    custom_allow = (
+        ", ".join(f"<code>{html.escape(x)}</code>" for x in allow_sources)
+        if allow_sources
+        else "<i>(chưa thêm)</i>"
+    )
+    lines.append(f"\n• <b>Fast-pass mặc định:</b> {fast_builtin}")
+    lines.append(f"• <b>Allowlist riêng:</b> {custom_allow}")
+    lines.append(
+        "\n<b>Lệnh nhanh:</b>\n"
+        "• <code>/rules mode shadow|enforce|off</code>\n"
+        "• <code>/rules misses [N]</code> — xem bài hay bị shadow gắn cờ\n"
+        "• <code>/rules allow list|add &lt;từ_nguồn&gt;|del &lt;từ_nguồn&gt;</code>"
+    )
+    return "\n".join(lines)
+
+
+async def render_rules_misses_html(
+    *,
+    post_repo: PostRepository,
+    limit: int = 10,
+    min_score: int = 7,
+) -> str:
+    """Render HTML list of recent shadow-dropped posts that AI still rated high."""
+    misses = await post_repo.get_shadow_misses(hours=168, limit=limit, min_score=min_score)
+    if not misses:
+        return "✅ 7 ngày qua chưa ghi nhận bài giá trị nào bị Shadow Filter gắn cờ sót."
+
+    lines = [f"🔎 <b>{len(misses)} bài hay bị Shadow Filter gắn cờ (7 ngày gần nhất):</b>"]
+    for idx, row in enumerate(misses, start=1):
+        title = str(row.get("title_vi") or row.get("raw_title") or "(không tiêu đề)")[:95]
+        src = str(row.get("source_name") or "-")[:28]
+        reason = str(row.get("rule_reason") or "-")
+        score = int(row.get("relevance_score") or 0)
+        status = str(row.get("delivery_status") or "-")
+        lines.append(
+            f"{idx}. <b>#{row['id']}</b> [<code>{score}/10</code>, {html.escape(status)}] "
+            f"<i>{html.escape(src)}</i>\n"
+            f"   {html.escape(title)}\n"
+            f"   ↳ rule: <code>{html.escape(reason)}</code>"
+        )
+    text = "\n".join(lines)
+    if len(text) > 3950:
+        text = text[:3920].rsplit("\n", 1)[0] + "\n<i>... (đã rút gọn)</i>"
+    return text

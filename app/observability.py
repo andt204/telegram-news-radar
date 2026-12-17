@@ -16,6 +16,7 @@ from app.models.schemas import AIAnalysisResult, RawPost
 
 if TYPE_CHECKING:
     from app.config import Settings
+    from app.pipeline.rule_filter import RuleDecision
 
 try:
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -262,9 +263,15 @@ class RadarTracer:
         result: AIAnalysisResult | None = None,
         final_error: Exception | None = None,
     ) -> tuple[bool, str]:
-        """Trace 100% of errors/fallbacks and watch/relevant posts; sample low-value noise."""
+        """Trace 100% of errors/fallbacks, shadow misses, and watch/relevant posts; sample low-value noise."""
         if final_error is not None or len(attempts) > 1 or any(a.status != "ok" for a in attempts):
             return True, "error_or_fallback"
+        if (
+            post.rule_action == "shadow_drop"
+            and result is not None
+            and (bool(result.matched_watch_slugs) or result.relevance_score >= 6)
+        ):
+            return True, "shadow_disagreement"
         if post.force_reprocess:
             return True, "watch_or_relevant"
         if result is not None and (bool(result.matched_watch_slugs) or result.relevance_score >= 6):
@@ -343,6 +350,11 @@ class RadarTracer:
                 root_attrs["radar.importance_score"] = int(result.importance_score)
                 root_attrs["radar.broad_category"] = result.broad_category
                 root_attrs["radar.matched_watch_slugs"] = ",".join(result.matched_watch_slugs)
+            if post.rule_action:
+                root_attrs["radar.rule_mode"] = post.rule_mode
+                root_attrs["radar.rule_action"] = post.rule_action
+                root_attrs["radar.rule_reason"] = post.rule_reason
+                root_attrs["radar.rule_stage"] = post.rule_stage
 
             root_span = self._tracer.start_span(
                 "radar.analyze_post",
@@ -408,6 +420,59 @@ class RadarTracer:
             return True
         except Exception as exc:
             logger.debug("RadarTracer emit failed (ignored): {}", exc)
+            return False
+
+    def emit_rule_drop_trace(
+        self,
+        post: RawPost,
+        decision: RuleDecision,
+        *,
+        mode: str = "enforce",
+    ) -> bool:
+        """Emit a lightweight sampled CHAIN span for pre-AI rule drops (0 LLM spans)."""
+        if not self.enabled or self._tracer is None:
+            return False
+        if not post.force_reprocess:
+            if self.low_value_sample_rate <= 0.0:
+                return False
+            if self.low_value_sample_rate < 1.0 and self._rng.random() >= self.low_value_sample_rate:
+                return False
+        try:
+            now_ns = time.time_ns()
+            output_payload = redact_secrets(
+                json.dumps(
+                    {
+                        "action": decision.action,
+                        "stage": decision.stage,
+                        "reason": decision.reason,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            span = self._tracer.start_span(
+                "radar.rule_drop",
+                start_time=now_ns,
+                attributes={
+                    "openinference.span.kind": "CHAIN",
+                    "radar.source": post.source_name,
+                    "radar.source_type": post.source_type,
+                    "radar.post_id": post.external_id,
+                    "radar.trace_reason": "rule_drop",
+                    "radar.rule_mode": mode or post.rule_mode or "enforce",
+                    "radar.rule_action": decision.action,
+                    "radar.rule_reason": decision.reason,
+                    "radar.rule_stage": decision.stage,
+                    "input.value": self._build_input_preview(post),
+                    "input.mime_type": "text/plain",
+                    "output.value": output_payload,
+                    "output.mime_type": "application/json",
+                },
+            )
+            span.set_status(Status(StatusCode.OK))
+            span.end(end_time=now_ns + 1)
+            return True
+        except Exception as exc:
+            logger.debug("RadarTracer rule_drop emit failed (ignored): {}", exc)
             return False
 
     def force_flush(self, timeout_millis: int = 3000) -> None:

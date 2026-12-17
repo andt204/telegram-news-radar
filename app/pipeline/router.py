@@ -27,6 +27,29 @@ def _dedup_preserve_order(items: list[int | None]) -> list[int | None]:
     return result
 
 
+def is_open_preferred_source_topic(
+    preferred_thread_id: int | None,
+    watch_items_by_slug: dict[str, WatchItemRecord],
+    category_routes: dict[str, int | None],
+    disabled_categories: set[str] | None = None,
+) -> bool:
+    """Return True when a source's preferred thread targets an open non-restricted topic."""
+    if preferred_thread_id is None:
+        return False
+    is_restricted_pref = bool(
+        disabled_categories
+        and any(
+            category_routes.get(cat) == preferred_thread_id
+            for cat in disabled_categories
+        )
+    )
+    is_watch_only_thread = (
+        any(w.target_thread_id == preferred_thread_id for w in watch_items_by_slug.values())
+        and preferred_thread_id not in category_routes.values()
+    )
+    return not is_restricted_pref and not is_watch_only_thread
+
+
 def decide_routing(
     analysis: AIAnalysisResult,
     mode: FilterMode,
@@ -109,26 +132,19 @@ def decide_routing(
             reason="Quet thu thu cong (force_send)",
         )
 
-    if preferred_thread_id is not None:
-        is_restricted_pref = bool(
-            disabled_categories
-            and any(
-                category_routes.get(cat) == preferred_thread_id
-                for cat in disabled_categories
-            )
+    if is_open_preferred_source_topic(
+        preferred_thread_id,
+        watch_items_by_slug,
+        category_routes,
+        disabled_categories,
+    ) and analysis.importance_score >= 3:
+        return RoutingDecision(
+            action="send_now",
+            target_thread_ids=[preferred_thread_id],
+            matched_watches=[],
+            is_watch_hit=False,
+            reason="Nguon uu tien gan cho Topic",
         )
-        is_watch_only_thread = (
-            any(w.target_thread_id == preferred_thread_id for w in watch_items_by_slug.values())
-            and preferred_thread_id not in category_routes.values()
-        )
-        if not is_restricted_pref and not is_watch_only_thread and analysis.importance_score >= 3:
-            return RoutingDecision(
-                action="send_now",
-                target_thread_ids=[preferred_thread_id],
-                matched_watches=[],
-                is_watch_hit=False,
-                reason="Nguon uu tien gan cho Topic",
-            )
 
     if mode == "strict":
         return RoutingDecision(

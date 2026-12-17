@@ -12,6 +12,8 @@ SourceType = Literal["telegram", "rss", "reddit"]
 WatchStatus = Literal["active", "digest_only", "paused"]
 BroadCategory = Literal["AI", "Tech", "Deal", "Crypto", "MMO", "Other"]
 FilterMode = Literal["strict", "broad"]
+RuleMode = Literal["off", "shadow", "enforce"]
+RuleAction = Literal["pass", "drop", "shadow_drop"]
 DeliveryStatus = Literal["sent", "queued_digest", "dropped", "cold_start", "failed"]
 
 
@@ -31,6 +33,10 @@ class RawPost(BaseModel):
     notify_chat_id: int | None = None
     priority: int = 1
     preferred_thread_id: int | None = None
+    rule_mode: str = ""
+    rule_action: str = ""
+    rule_reason: str = ""
+    rule_stage: str = ""
 
     @field_validator("published_at", mode="after")
     @classmethod
@@ -191,6 +197,10 @@ class SourceRecord:
     created_at: str
     priority: int = 1
     preferred_thread_id: int | None = None
+    rule_mode: str = ""
+    rule_action: str = ""
+    rule_reason: str = ""
+    rule_stage: str = ""
     preferred_label: str = ""
 
 
@@ -230,3 +240,6 @@ class PostRecord:
     digest_sent_at: str | None
     created_at: str
     source_name: str = ""
+    rule_action: str = ""
+    rule_reason: str = ""
+    rule_stage: str = ""

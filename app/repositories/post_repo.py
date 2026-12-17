@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 import json
+from typing import Any
 
 from app.models.database import Database, utc_now_iso
 from app.models.schemas import PostRecord
@@ -16,7 +17,8 @@ def _row_to_post(row) -> PostRecord:
     except json.JSONDecodeError:
         slugs = []
 
-    source_name = row["source_name"] if "source_name" in row.keys() else ""
+    row_keys = set(row.keys())
+    source_name = row["source_name"] if "source_name" in row_keys else ""
     return PostRecord(
         id=row["id"],
         source_id=row["source_id"],
@@ -35,6 +37,9 @@ def _row_to_post(row) -> PostRecord:
         digest_sent_at=row["digest_sent_at"],
         created_at=row["created_at"],
         source_name=source_name or "",
+        rule_action=row["rule_action"] if "rule_action" in row_keys else "",
+        rule_reason=row["rule_reason"] if "rule_reason" in row_keys else "",
+        rule_stage=row["rule_stage"] if "rule_stage" in row_keys else "",
     )
 
 
@@ -100,6 +105,9 @@ class PostRepository:
         relevance_score: int,
         importance_score: int,
         delivery_status: str,
+        rule_action: str = "",
+        rule_reason: str = "",
+        rule_stage: str = "",
         upsert: bool = False,
     ) -> int | None:
         """Insert a post record (or update on conflict when upsert=True) and return its id."""
@@ -107,16 +115,18 @@ class PostRepository:
             INSERT OR IGNORE INTO posts(
                 source_id, external_id, raw_url, canonical_url, title_hash, raw_title,
                 title_vi, summary_vi, broad_category, matched_watch_slugs,
-                relevance_score, importance_score, delivery_status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                relevance_score, importance_score, delivery_status,
+                rule_action, rule_reason, rule_stage, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         if upsert:
             sql = """
                 INSERT INTO posts(
                     source_id, external_id, raw_url, canonical_url, title_hash, raw_title,
                     title_vi, summary_vi, broad_category, matched_watch_slugs,
-                    relevance_score, importance_score, delivery_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    relevance_score, importance_score, delivery_status,
+                    rule_action, rule_reason, rule_stage, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(source_id, external_id) DO UPDATE SET
                     raw_url = excluded.raw_url,
                     canonical_url = excluded.canonical_url,
@@ -128,7 +138,10 @@ class PostRepository:
                     matched_watch_slugs = excluded.matched_watch_slugs,
                     relevance_score = excluded.relevance_score,
                     importance_score = excluded.importance_score,
-                    delivery_status = excluded.delivery_status
+                    delivery_status = excluded.delivery_status,
+                    rule_action = excluded.rule_action,
+                    rule_reason = excluded.rule_reason,
+                    rule_stage = excluded.rule_stage
             """
         cursor = await self.db.conn.execute(
             sql,
@@ -146,6 +159,9 @@ class PostRepository:
                 relevance_score,
                 importance_score,
                 delivery_status,
+                rule_action,
+                rule_reason,
+                rule_stage,
                 utc_now_iso(),
             ),
         )
@@ -224,3 +240,85 @@ class PostRepository:
         )
         rows = await cursor.fetchall()
         return {row["delivery_status"]: row["cnt"] for row in rows}
+
+    async def get_rule_stats(
+        self, *, hours: int = 24, min_score: int = 7
+    ) -> dict[str, Any]:
+        """Summarize pre-AI rule-filter decisions and shadow-mode misses."""
+        cutoff = (now_utc7() - timedelta(hours=hours)).isoformat()
+        cur = await self.db.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN rule_action = 'pass' THEN 1 ELSE 0 END) AS passed,
+                SUM(CASE WHEN rule_action = 'drop' THEN 1 ELSE 0 END) AS dropped,
+                SUM(CASE WHEN rule_action = 'shadow_drop' THEN 1 ELSE 0 END) AS shadow_dropped,
+                SUM(
+                    CASE WHEN rule_action = 'shadow_drop'
+                          AND (delivery_status IN ('sent', 'queued_digest') OR relevance_score >= ?)
+                    THEN 1 ELSE 0 END
+                ) AS shadow_misses,
+                SUM(
+                    CASE WHEN delivery_status IN ('sent', 'queued_digest') OR relevance_score >= ?
+                    THEN 1 ELSE 0 END
+                ) AS high_value_total
+            FROM posts
+            WHERE datetime(created_at) >= datetime(?)
+              AND delivery_status != 'cold_start'
+              AND rule_action != ''
+            """,
+            (min_score, min_score, cutoff),
+        )
+        agg = await cur.fetchone()
+        reason_cur = await self.db.conn.execute(
+            """
+            SELECT rule_action, rule_reason, COUNT(*) AS cnt
+            FROM posts
+            WHERE datetime(created_at) >= datetime(?)
+              AND delivery_status != 'cold_start'
+              AND rule_action IN ('drop', 'shadow_drop')
+            GROUP BY rule_action, rule_reason
+            ORDER BY cnt DESC
+            LIMIT 8
+            """,
+            (cutoff,),
+        )
+        reasons = [dict(r) for r in await reason_cur.fetchall()]
+        return {
+            "total": int((agg["total"] if agg else 0) or 0),
+            "passed": int((agg["passed"] if agg else 0) or 0),
+            "dropped": int((agg["dropped"] if agg else 0) or 0),
+            "shadow_dropped": int((agg["shadow_dropped"] if agg else 0) or 0),
+            "shadow_misses": int((agg["shadow_misses"] if agg else 0) or 0),
+            "high_value_total": int((agg["high_value_total"] if agg else 0) or 0),
+            "by_reason": reasons,
+        }
+
+    async def get_shadow_misses(
+        self, *, hours: int = 168, limit: int = 10, min_score: int = 7
+    ) -> list[dict[str, Any]]:
+        """Return recent posts flagged `shadow_drop` that AI scored high or delivered."""
+        cutoff = (now_utc7() - timedelta(hours=hours)).isoformat()
+        cur = await self.db.conn.execute(
+            """
+            SELECT
+                p.id,
+                COALESCE(NULLIF(s.title, ''), s.identifier, '-') AS source_name,
+                p.raw_title,
+                p.title_vi,
+                p.relevance_score,
+                p.delivery_status,
+                p.matched_watch_slugs,
+                p.rule_reason,
+                p.created_at
+            FROM posts p
+            LEFT JOIN sources s ON s.id = p.source_id
+            WHERE datetime(p.created_at) >= datetime(?)
+              AND p.rule_action = 'shadow_drop'
+              AND (p.delivery_status IN ('sent', 'queued_digest') OR p.relevance_score >= ?)
+            ORDER BY p.id DESC
+            LIMIT ?
+            """,
+            (cutoff, min_score, max(1, min(30, limit))),
+        )
+        return [dict(r) for r in await cur.fetchall()]

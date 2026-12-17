@@ -67,6 +67,9 @@ CREATE TABLE IF NOT EXISTS posts (
     relevance_score INTEGER NOT NULL DEFAULT 0,
     importance_score INTEGER NOT NULL DEFAULT 0,
     delivery_status TEXT NOT NULL DEFAULT 'dropped',
+    rule_action TEXT NOT NULL DEFAULT '',
+    rule_reason TEXT NOT NULL DEFAULT '',
+    rule_stage TEXT NOT NULL DEFAULT '',
     digest_sent_at TEXT,
     created_at TEXT NOT NULL,
     UNIQUE(source_id, external_id)
@@ -155,6 +158,20 @@ class Database:
         for col_name, ddl in migrations.items():
             if col_name not in cols:
                 await self._conn.execute(ddl)
+
+        post_cursor = await self._conn.execute("PRAGMA table_info(posts)")
+        post_cols = {row["name"] for row in await post_cursor.fetchall()}
+        post_migrations = {
+            "rule_action": "ALTER TABLE posts ADD COLUMN rule_action TEXT NOT NULL DEFAULT ''",
+            "rule_reason": "ALTER TABLE posts ADD COLUMN rule_reason TEXT NOT NULL DEFAULT ''",
+            "rule_stage": "ALTER TABLE posts ADD COLUMN rule_stage TEXT NOT NULL DEFAULT ''",
+        }
+        for col_name, ddl in post_migrations.items():
+            if col_name not in post_cols:
+                await self._conn.execute(ddl)
+        await self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posts_rule_action ON posts(rule_action, created_at);"
+        )
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -171,6 +188,7 @@ class Database:
         """Load initial watch items, sources, categories, and settings when DB is empty."""
         default_mode = settings.default_filter_mode if settings else "strict"
         default_threshold = str(settings.default_relevance_threshold if settings else 7)
+        default_rule_mode = settings.rule_filter_mode if settings else "shadow"
         digest_hour = str(settings.digest_hour if settings else 21)
         digest_minute = str(settings.digest_minute if settings else 0)
 
@@ -179,6 +197,7 @@ class Database:
             [
                 ("filter_mode", default_mode),
                 ("relevance_threshold", default_threshold),
+                ("rule_filter_mode", default_rule_mode),
                 ("digest_hour", digest_hour),
                 ("digest_minute", digest_minute),
             ],
