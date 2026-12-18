@@ -18,6 +18,12 @@ from app.bot.middlewares import is_admin
 from app.bot.topic_provisioner import ensure_watch_topic
 from app.bot.views import render_watch_detail_text
 from app.config import Settings
+from app.pipeline.ai_processor import AIProcessor
+from app.pipeline.rule_compiler import (
+    compile_and_save_watch_profile,
+    format_rule_profile_summary_html,
+)
+from app.pipeline.rule_filter import CURATED_WATCH_SLUGS
 from app.repositories.settings_repo import SettingsRepository
 from app.repositories.watch_repo import WatchRepository
 
@@ -45,6 +51,7 @@ async def _finalize_wizard_creation(
     watch_repo: WatchRepository,
     settings_repo: SettingsRepository,
     exclude_rules: str,
+    ai_processor: AIProcessor | None = None,
 ) -> None:
     data = await state.get_data()
     await state.clear()
@@ -105,8 +112,15 @@ async def _finalize_wizard_creation(
                 logger.warning("Wizard auto-create topic failed for '{}': {}", created.slug, exc)
         header = f"✅ <b>Đã thêm Watchlist mới!</b>\n{topic_note}\n"
 
+    rule_note = ""
+    if created.slug.lower() not in CURATED_WATCH_SLUGS and ai_processor is not None:
+        created, compiled_profile = await compile_and_save_watch_profile(
+            created, watch_repo, ai_processor
+        )
+        rule_note = f"\n\n{format_rule_profile_summary_html(compiled_profile)}"
+
     await target_message.answer(
-        header + render_watch_detail_text(created),
+        header + render_watch_detail_text(created) + rule_note,
         parse_mode=ParseMode.HTML,
         reply_markup=build_watch_detail_keyboard(created, deal_thread_id=deal_thread_id),
     )
@@ -240,6 +254,7 @@ async def cb_wizard_skip_exclude(
     settings: Settings,
     watch_repo: WatchRepository,
     settings_repo: SettingsRepository,
+    ai_processor: AIProcessor | None = None,
 ) -> None:
     if not is_admin(callback.from_user.id, settings):
         await callback.answer("⛔ Chỉ Admin mới thao tác được.", show_alert=True)
@@ -253,6 +268,7 @@ async def cb_wizard_skip_exclude(
             watch_repo=watch_repo,
             settings_repo=settings_repo,
             exclude_rules="",
+            ai_processor=ai_processor,
         )
 
 
@@ -268,6 +284,7 @@ async def wiz_receive_exclude(
     settings: Settings,
     watch_repo: WatchRepository,
     settings_repo: SettingsRepository,
+    ai_processor: AIProcessor | None = None,
 ) -> None:
     if not is_admin(message.from_user.id if message.from_user else None, settings):
         return
@@ -279,6 +296,7 @@ async def wiz_receive_exclude(
         watch_repo=watch_repo,
         settings_repo=settings_repo,
         exclude_rules=exclude,
+        ai_processor=ai_processor,
     )
 
 
@@ -332,6 +350,7 @@ async def wiz_receive_edit_desc(
     settings: Settings,
     watch_repo: WatchRepository,
     settings_repo: SettingsRepository,
+    ai_processor: AIProcessor | None = None,
 ) -> None:
     if not is_admin(message.from_user.id if message.from_user else None, settings):
         return
@@ -368,9 +387,16 @@ async def wiz_receive_edit_desc(
         await message.reply("❌ Không tìm thấy mục Watchlist cần sửa.")
         return
 
+    rule_note = ""
+    if updated.slug.lower() not in CURATED_WATCH_SLUGS and ai_processor is not None:
+        updated, compiled_profile = await compile_and_save_watch_profile(
+            updated, watch_repo, ai_processor
+        )
+        rule_note = f"\n\n{format_rule_profile_summary_html(compiled_profile)}"
+
     deal_thread_id = await _get_deal_thread_id(settings_repo)
     await message.reply(
-        "✅ <b>Đã cập nhật tiêu chí săn tin!</b>\n\n" + render_watch_detail_text(updated),
+        "✅ <b>Đã cập nhật tiêu chí săn tin!</b>\n\n" + render_watch_detail_text(updated) + rule_note,
         parse_mode=ParseMode.HTML,
         reply_markup=build_watch_detail_keyboard(updated, deal_thread_id=deal_thread_id),
     )

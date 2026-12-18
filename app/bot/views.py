@@ -38,7 +38,9 @@ async def render_dashboard_text(
     sources = await source_repo.list_sources()
     stats = await post_repo.get_stats_24h()
     rule_mode = await settings_repo.get_rule_mode(default=settings.rule_filter_mode)
+    triage_mode = await settings_repo.get_batch_triage_mode(default=settings.batch_triage_mode)
     rule_stats = await post_repo.get_rule_stats(hours=24, min_score=threshold)
+    triage_stats = await post_repo.get_triage_stats(hours=24, min_score=threshold)
 
     active_watches = [w for w in watches if w.status == "active"]
     enabled_sources = [s for s in sources if s.enabled]
@@ -83,6 +85,18 @@ async def render_dashboard_text(
                 else (
                     f" (24h: chặn <b>{rule_stats['dropped']}</b>/{rule_stats['total']} trước AI)"
                     if rule_mode == "enforce"
+                    else ""
+                )
+            )
+        ),
+        (
+            f"• <b>Batch Triage:</b> <code>{html.escape(triage_mode.upper())}</code>"
+            + (
+                f" (24h: lọc thử <b>{triage_stats['shadow_dropped']}</b>, sót <b>{triage_stats['shadow_misses']}</b>)"
+                if triage_mode == "shadow"
+                else (
+                    f" (24h: chặn <b>{triage_stats['dropped']}</b> ở tầng 1)"
+                    if triage_mode == "enforce"
                     else ""
                 )
             )
@@ -319,6 +333,13 @@ def render_watch_detail_text(item: WatchItemRecord) -> str:
     ]
     if item.exclude_rules:
         lines.append(f"\n🚫 <b>Quy tắc loại trừ:</b>\n{html.escape(item.exclude_rules)}")
+    if item.rule_profile is not None and item.rule_profile.is_usable():
+        rp = item.rule_profile
+        model_tag = f" ({html.escape(rp.generated_by)})" if rp.generated_by else ""
+        lines.append(
+            f"\n🧠 <b>Rule AI đã biên dịch:</b> <code>{len(rp.strong_phrases)}</code> cụm mạnh, "
+            f"<code>{len(rp.entities)}</code> thực thể, <code>{len(rp.signals)}</code> tín hiệu{model_tag}"
+        )
     if item.negative_examples:
         lines.append(f"\n👎 <b>Đã học tránh {len(item.negative_examples)} bài không phù hợp.</b>")
     return "\n".join(lines)
@@ -517,12 +538,15 @@ async def render_rules_status_html(
     settings_repo: SettingsRepository,
     post_repo: PostRepository,
 ) -> str:
-    """Render HTML summary of Pre-AI Rule Filter mode, hit rates, and shadow misses."""
+    """Render HTML summary of Pre-AI Rule Filter and Stage-1 Batch Triage stats."""
     rule_mode = await settings_repo.get_rule_mode(default=settings.rule_filter_mode)
+    triage_mode = await settings_repo.get_batch_triage_mode(default=settings.batch_triage_mode)
     threshold = await settings_repo.get_threshold()
     allow_sources = await settings_repo.list_rule_allow_sources()
     s24 = await post_repo.get_rule_stats(hours=24, min_score=threshold)
     s7d = await post_repo.get_rule_stats(hours=168, min_score=threshold)
+    t24 = await post_repo.get_triage_stats(hours=24, min_score=threshold)
+    t7d = await post_repo.get_triage_stats(hours=168, min_score=threshold)
 
     mode_desc = {
         "shadow": "Chạy song song để đo lọc bỏ &amp; Recall, chưa chặn AI",
@@ -530,8 +554,14 @@ async def render_rules_status_html(
         "off": "Tạm tắt bộ lọc rule trước AI",
     }.get(rule_mode, rule_mode)
 
+    triage_desc = {
+        "shadow": "Sàng lọc lô song song để đo Recall, chưa chặn Detail AI",
+        "enforce": "Loại bài không khớp ở tầng 1, chỉ gọi Detail AI cho bài giữ lại",
+        "off": "Tắt sàng lọc theo lô (gọi thẳng Detail AI)",
+    }.get(triage_mode, triage_mode)
+
     lines = [
-        "🛡 <b>PRE-AI RULE FILTER (ĐA NGÔN NGỮ VI/EN/ZH)</b>",
+        "🛡 <b>PRE-AI RULE FILTER (TẦNG 0 — VI/EN/ZH)</b>",
         f"• <b>Chế độ:</b> <code>{html.escape(rule_mode.upper())}</code> — <i>{mode_desc}</i>",
         "",
         *_fmt_rule_window("24h qua", s24),
@@ -554,9 +584,33 @@ async def render_rules_status_html(
     )
     lines.append(f"\n• <b>Fast-pass mặc định:</b> {fast_builtin}")
     lines.append(f"• <b>Allowlist riêng:</b> {custom_allow}")
+
+    lines.extend(
+        [
+            "",
+            "🧺 <b>BATCH TRIAGE (TẦNG 1 → DETAIL)</b>",
+            f"• <b>Chế độ:</b> <code>{html.escape(triage_mode.upper())}</code> — <i>{triage_desc}</i>",
+            (
+                f"• <b>Gom lô:</b> tối đa <code>{settings.batch_triage_size}</code> bài | "
+                f"tối thiểu <code>{settings.batch_triage_min_items}</code> | "
+                f"cửa sổ <code>{settings.batch_triage_window_sec:.0f}s</code>"
+            ),
+            (
+                f"• <b>24h qua:</b> chặn <code>{t24['dropped']:,}</code> | "
+                f"shadow <code>{t24['shadow_dropped']:,}</code> | sót <code>{t24['shadow_misses']}</code>"
+            ),
+            (
+                f"• <b>7 ngày:</b> chặn <code>{t7d['dropped']:,}</code> | "
+                f"shadow <code>{t7d['shadow_dropped']:,}</code> | sót <code>{t7d['shadow_misses']}</code>"
+            ),
+        ]
+    )
+
     lines.append(
         "\n<b>Lệnh nhanh:</b>\n"
         "• <code>/rules mode shadow|enforce|off</code>\n"
+        "• <code>/rules triage shadow|enforce|off</code>\n"
+        "• <code>/rules recompile [slug|all]</code> — biên dịch rule AI cho Watchlist\n"
         "• <code>/rules misses [N]</code> — xem bài hay bị shadow gắn cờ\n"
         "• <code>/rules allow list|add &lt;từ_nguồn&gt;|del &lt;từ_nguồn&gt;</code>"
     )

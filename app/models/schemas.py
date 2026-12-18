@@ -37,6 +37,11 @@ class RawPost(BaseModel):
     rule_action: str = ""
     rule_reason: str = ""
     rule_stage: str = ""
+    ocr_used: bool = False
+    ocr_lang: str = ""
+    ocr_chars: int = 0
+    ocr_ms: int = 0
+    ocr_empty: bool = False
 
     @field_validator("published_at", mode="after")
     @classmethod
@@ -201,7 +206,63 @@ class SourceRecord:
     rule_action: str = ""
     rule_reason: str = ""
     rule_stage: str = ""
+    ocr_used: bool = False
+    ocr_lang: str = ""
+    ocr_chars: int = 0
+    ocr_ms: int = 0
+    ocr_empty: bool = False
     preferred_label: str = ""
+
+
+class WatchRuleProfile(BaseModel):
+    """LLM-compiled multi-language rule profile cached on a watch_items row."""
+
+    strong_phrases: list[str] = Field(default_factory=list)
+    entities: list[str] = Field(default_factory=list)
+    signals: list[str] = Field(default_factory=list)
+    exclude_terms: list[str] = Field(default_factory=list)
+    generated_by: str = ""
+
+    @field_validator("strong_phrases", "entities", "signals", "exclude_terms", mode="before")
+    @classmethod
+    def _coerce_term_list(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple, set)):
+            return [str(x).strip() for x in value if x is not None and str(x).strip()]
+        cleaned = str(value).strip()
+        return [cleaned] if cleaned else []
+
+    @field_validator("generated_by", mode="before")
+    @classmethod
+    def _coerce_generated_by(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()
+
+    def is_usable(self) -> bool:
+        """Return True when the compiled profile has enough positive signals to match posts."""
+        return bool(self.strong_phrases or (self.entities and self.signals))
+
+
+@dataclass(slots=True)
+class TriageKeepItem:
+    """Single item selected by Stage-1 batch triage to proceed to Detail analysis."""
+
+    index: int
+    slugs: list[str] = field(default_factory=list)
+    reason: str = ""
+
+
+@dataclass(slots=True)
+class BatchTriageResult:
+    """Outcome from Stage-1 AI batch triage screening."""
+
+    kept: dict[int, TriageKeepItem] = field(default_factory=dict)
+    attempts: list[Any] = field(default_factory=list)
+    model: str = ""
+    start_ns: int = 0
+    end_ns: int = 0
 
 
 @dataclass(slots=True)
@@ -217,6 +278,7 @@ class WatchItemRecord:
     status: WatchStatus = "active"
     target_thread_id: int | None = None
     created_at: str = ""
+    rule_profile: WatchRuleProfile | None = None
 
 
 @dataclass(slots=True)

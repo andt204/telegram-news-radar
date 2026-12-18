@@ -53,6 +53,12 @@ from app.collectors.feed_poller import FeedPoller
 from app.collectors.source_discovery import discover_feed_url
 from app.collectors.telegram_userbot import TelegramUserbot
 from app.config import Settings
+from app.pipeline.ai_processor import AIProcessor
+from app.pipeline.rule_compiler import (
+    compile_and_save_watch_profile,
+    format_rule_profile_summary_html,
+)
+from app.pipeline.rule_filter import CURATED_WATCH_SLUGS
 from app.repositories.post_repo import PostRepository
 from app.repositories.settings_repo import (
     VALID_RULE_MODES,
@@ -421,6 +427,8 @@ async def cmd_rules(
     settings: Settings,
     settings_repo: SettingsRepository,
     post_repo: PostRepository,
+    watch_repo: WatchRepository | None = None,
+    ai_processor: AIProcessor | None = None,
 ) -> None:
     if not await _require_admin(message, settings):
         return
@@ -449,6 +457,92 @@ async def cmd_rules(
         await settings_repo.set_rule_mode(new_mode)  # type: ignore[arg-type]
         await message.reply(
             f"✅ Đã chuyển Pre-AI Rule Filter sang <code>{new_mode.upper()}</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if sub == "triage":
+        if len(raw_args) < 2:
+            cur_triage = await settings_repo.get_batch_triage_mode(
+                default=settings.batch_triage_mode
+            )
+            await message.reply(
+                f"🧺 Batch Triage hiện tại: <code>{cur_triage.upper()}</code>\n"
+                f"• Gom lô: tối đa <code>{settings.batch_triage_size}</code> bài | "
+                f"tối thiểu <code>{settings.batch_triage_min_items}</code> | "
+                f"cửa sổ <code>{settings.batch_triage_window_sec:.0f}s</code>\n"
+                "Dùng <code>/rules triage shadow|enforce|off</code> để đổi.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        new_triage = raw_args[1].lower()
+        if new_triage not in VALID_RULE_MODES:
+            await message.reply(
+                "❌ Mode Batch Triage hợp lệ: <code>shadow</code> | <code>enforce</code> | <code>off</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await settings_repo.set_batch_triage_mode(new_triage)  # type: ignore[arg-type]
+        await message.reply(
+            f"✅ Đã chuyển Batch Triage sang <code>{new_triage.upper()}</code>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if sub == "recompile":
+        if watch_repo is None or ai_processor is None:
+            await message.reply("⚠️ Thiếu WatchRepository hoặc AIProcessor để biên dịch rule.")
+            return
+        target = raw_args[1].strip() if len(raw_args) >= 2 else "all"
+        if target.lower() == "all":
+            watches = await watch_repo.list_watches()
+            compilable = [w for w in watches if w.slug.lower() not in CURATED_WATCH_SLUGS]
+            if not compilable:
+                await message.reply("ℹ️ Chỉ có các Watchlist mặc định (đang dùng bộ rule tinh chỉnh sẵn).")
+                return
+            status_msg = await message.reply(
+                f"⏳ Đang biên dịch rule AI cho <b>{len(compilable)}</b> Watchlist...",
+                parse_mode=ParseMode.HTML,
+            )
+            ok_cnt = 0
+            report_lines = ["🧠 <b>KẾT QUẢ BIÊN DỊCH RULE AI:</b>"]
+            for w in compilable:
+                _, prof = await compile_and_save_watch_profile(w, watch_repo, ai_processor)
+                if prof is not None:
+                    ok_cnt += 1
+                    report_lines.append(
+                        f"• ✅ <code>{html.escape(w.slug)}</code>: "
+                        f"{len(prof.strong_phrases)} cụm, {len(prof.entities)} thực thể, {len(prof.signals)} tín hiệu"
+                    )
+                else:
+                    report_lines.append(
+                        f"• ⚠️ <code>{html.escape(w.slug)}</code>: lỗi biên dịch (giữ fallback)"
+                    )
+            curated_str = ", ".join(f"<code>{s}</code>" for s in sorted(CURATED_WATCH_SLUGS))
+            report_lines.append(
+                f"\nHoàn tất: <b>{ok_cnt}/{len(compilable)}</b>. "
+                f"<i>(Nhóm mặc định {curated_str} giữ matcher chuyên biệt.)</i>"
+            )
+            await status_msg.edit_text("\n".join(report_lines), parse_mode=ParseMode.HTML)
+            return
+
+        item = (
+            await watch_repo.get_by_id(int(target))
+            if target.isdigit()
+            else await watch_repo.get_by_slug(target)
+        )
+        if item is None:
+            await message.reply(f"❌ Không tìm thấy Watchlist <code>{html.escape(target)}</code>.", parse_mode=ParseMode.HTML)
+            return
+        _, compiled = await compile_and_save_watch_profile(item, watch_repo, ai_processor)
+        curated_note = (
+            "\n<i>Lưu ý: slug mặc định này đang ưu tiên bộ matcher tinh chỉnh sẵn ở runtime.</i>"
+            if item.slug.lower() in CURATED_WATCH_SLUGS
+            else ""
+        )
+        await message.reply(
+            f"🎯 <b>{html.escape(item.name)}</b> (<code>{html.escape(item.slug)}</code>)\n\n"
+            f"{format_rule_profile_summary_html(compiled)}{curated_note}",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -506,6 +600,8 @@ async def cmd_rules(
         "❓ Cú pháp:\n"
         "• <code>/rules</code> hoặc <code>/rules status</code>\n"
         "• <code>/rules mode shadow|enforce|off</code>\n"
+        "• <code>/rules triage shadow|enforce|off</code>\n"
+        "• <code>/rules recompile [slug|all]</code>\n"
         "• <code>/rules misses [N]</code>\n"
         "• <code>/rules allow list|add &lt;pattern&gt;|del &lt;pattern&gt;</code>",
         parse_mode=ParseMode.HTML,
@@ -593,6 +689,7 @@ async def cmd_watch(
     command: CommandObject,
     settings: Settings,
     watch_repo: WatchRepository,
+    ai_processor: AIProcessor | None = None,
 ) -> None:
     if not await _require_admin(message, settings):
         return
@@ -656,9 +753,16 @@ async def cmd_watch(
                 except Exception as exc:
                     logger.warning("Auto-create topic failed for watch '{}': {}", created.slug, exc)
 
+        rule_note = ""
+        if created.slug.lower() not in CURATED_WATCH_SLUGS and ai_processor is not None:
+            created, compiled_profile = await compile_and_save_watch_profile(
+                created, watch_repo, ai_processor
+            )
+            rule_note = f"\n\n{format_rule_profile_summary_html(compiled_profile)}"
+
         await message.reply(
             f"✅ Đã thêm Watchlist <b>{html.escape(created.name)}</b> (slug: <code>{html.escape(created.slug)}</code>).\n"
-            f"{topic_msg}",
+            f"{topic_msg}{rule_note}",
             parse_mode=ParseMode.HTML,
         )
         return

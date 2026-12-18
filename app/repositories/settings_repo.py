@@ -7,6 +7,7 @@ from app.models.schemas import FilterMode, RuleMode
 
 SETTING_RULE_FILTER_MODE = "rule_filter_mode"
 SETTING_RULE_ALLOW_SOURCES = "rule_allow_sources"
+SETTING_BATCH_TRIAGE_MODE = "batch_triage_mode"
 VALID_RULE_MODES: tuple[RuleMode, ...] = ("off", "shadow", "enforce")
 
 
@@ -66,6 +67,17 @@ class SettingsRepository:
         if mode not in VALID_RULE_MODES:
             raise ValueError(f"Unsupported rule mode: {mode}")
         await self.set_setting(SETTING_RULE_FILTER_MODE, mode)
+
+    async def get_batch_triage_mode(self, default: RuleMode = "shadow") -> RuleMode:
+        value = (await self.get_setting(SETTING_BATCH_TRIAGE_MODE, default)).strip().lower()
+        if value in VALID_RULE_MODES:
+            return value  # type: ignore[return-value]
+        return default
+
+    async def set_batch_triage_mode(self, mode: RuleMode) -> None:
+        if mode not in VALID_RULE_MODES:
+            raise ValueError(f"Unsupported batch triage mode: {mode}")
+        await self.set_setting(SETTING_BATCH_TRIAGE_MODE, mode)
 
     async def list_rule_allow_sources(self) -> list[str]:
         raw = await self.get_setting(SETTING_RULE_ALLOW_SOURCES, "[]")

@@ -14,6 +14,7 @@ from app.bot.deal_wizard import wizard_router
 from app.bot.handlers_admin import admin_router, setup_bot_commands
 from app.bot.publisher import TelegramPublisher
 from app.collectors.feed_poller import FeedPoller
+from app.collectors.image_ocr import LocalImageOCR
 from app.collectors.telegram_userbot import TelegramUserbot
 from app.config import Settings, get_settings
 from app.models.database import Database
@@ -96,6 +97,8 @@ async def run_app() -> None:
         is_userbot_running=lambda: userbot.is_running,
     )
 
+    image_ocr = LocalImageOCR.from_settings(settings)
+
     worker = PipelineWorker(
         queue=queue,
         post_repo=post_repo,
@@ -107,6 +110,13 @@ async def run_app() -> None:
         http_client=http_client,
         tracer=tracer,
         default_rule_mode=settings.rule_filter_mode,
+        default_batch_triage_mode=settings.batch_triage_mode,
+        batch_triage_size=settings.batch_triage_size,
+        batch_triage_min_items=settings.batch_triage_min_items,
+        batch_triage_window_sec=settings.batch_triage_window_sec,
+        batch_triage_preview_chars=settings.batch_triage_preview_chars,
+        image_ocr=image_ocr,
+        ocr_drop_empty_image_posts=settings.ocr_drop_empty_image_posts,
     )
 
     dp = Dispatcher()
@@ -151,6 +161,7 @@ async def run_app() -> None:
             publisher=publisher,
             http_client=http_client,
             usage_repo=usage_repo,
+            ai_processor=ai_processor,
         )
     finally:
         logger.info("Shutting down Telegram News Radar...")

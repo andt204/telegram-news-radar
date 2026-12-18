@@ -40,6 +40,9 @@ from app.bot.views import (
 from app.collectors.feed_poller import FeedPoller
 from app.collectors.telegram_userbot import TelegramUserbot
 from app.config import Settings
+from app.pipeline.ai_processor import AIProcessor
+from app.pipeline.rule_compiler import compile_and_save_watch_profile
+from app.pipeline.rule_filter import CURATED_WATCH_SLUGS
 from app.repositories.post_repo import PostRepository
 from app.repositories.settings_repo import SettingsRepository
 from app.repositories.source_repo import SourceRepository
@@ -332,6 +335,7 @@ async def cb_deal_hub(
     settings: Settings,
     settings_repo: SettingsRepository,
     watch_repo: WatchRepository,
+    ai_processor: AIProcessor | None = None,
 ) -> None:
     """Handle Deal & Sale Hub navigation, mode toggle, and 1-tap preset switches."""
     if not is_admin(callback.from_user.id, settings):
@@ -371,7 +375,7 @@ async def cb_deal_hub(
         deal_thread_id = (await settings_repo.get_all_topic_threads()).get("Deal")
         existing = await watch_repo.get_by_slug(slug)
         if existing is None:
-            await watch_repo.create_watch(
+            created = await watch_repo.create_watch(
                 name=preset.name,
                 description=preset.description,
                 exclude_rules=preset.exclude_rules,
@@ -379,7 +383,11 @@ async def cb_deal_hub(
                 target_thread_id=deal_thread_id,
                 slug=preset.slug,
             )
-            toast = f"✅ Đã bật săn: {preset.name}"
+            await callback.answer(f"✅ Đã bật săn: {preset.name}")
+            if created.slug.lower() not in CURATED_WATCH_SLUGS and ai_processor is not None:
+                await compile_and_save_watch_profile(created, watch_repo, ai_processor)
+            await _refresh_deal_hub_message(callback.message, watch_repo, settings_repo)
+            return
         else:
             new_status = "paused" if existing.status == "active" else "active"
             updated = await watch_repo.set_status(existing.id, new_status)

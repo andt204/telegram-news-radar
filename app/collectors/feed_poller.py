@@ -3,26 +3,22 @@
 import asyncio
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+import hashlib
+import html
+from pathlib import Path
 import re
 from time import monotonic
-from urllib.parse import parse_qs, quote_plus, urlparse
+from urllib.parse import parse_qs, quote_plus, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 import feedparser
 import httpx
 from loguru import logger
 
-_BROWSER_RSS_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/rss+xml,application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8",
-}
-
 from app.collectors.content_extractor import html_to_clean_text
 from app.config import Settings
 from app.models.schemas import RawPost, SourceRecord
+from app.pipeline.rule_filter import count_non_url_alnum_cjk
 from app.repositories.post_repo import PostRepository
 from app.repositories.source_repo import SourceRepository
 from app.time_utils import TZ_UTC7, now_utc7, to_utc7
@@ -43,7 +39,75 @@ def _entry_external_id(entry) -> str:
     return str(raw_id).strip()[:500]
 
 
+_BROWSER_RSS_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/rss+xml,application/atom+xml,application/xml,text/xml;q=0.9,*/*;q=0.8",
+}
+
 _ENTRY_SKIP_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg")
+_BG_IMAGE_URL_RE = re.compile(
+    r"background-image\s*:\s*url\(\s*['\"]?([^'\"\)]+)['\"]?\s*\)",
+    re.IGNORECASE,
+)
+_SKIP_HTML_IMAGE_HINTS = ("emoji", "rsrc.php", "1x1", "pixel", "spacer", "/images/emoji")
+_MAX_WEB_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+def _extract_tg_photo_urls(node: Any, *, limit: int = 2) -> list[str]:
+    """Extract photo URLs from public Telegram `.tgme_widget_message_photo_wrap` style tags."""
+    if node is None or limit <= 0:
+        return []
+    urls: list[str] = []
+    for photo_el in node.select(".tgme_widget_message_photo_wrap"):
+        style = str(photo_el.get("style") or "")
+        for raw_match in _BG_IMAGE_URL_RE.findall(style):
+            candidate = html.unescape(raw_match).strip()
+            if not candidate.startswith(("http://", "https://")):
+                continue
+            if candidate not in urls:
+                urls.append(candidate)
+                if len(urls) >= limit:
+                    return urls
+    return urls
+
+
+def _extract_html_image_urls(
+    raw_html_blocks: list[str], *, base_url: str = "", limit: int = 2
+) -> list[str]:
+    """Extract substantive <img src> URLs from RSSHub/HTML post bodies, skipping icons/emojis."""
+    if not raw_html_blocks or limit <= 0:
+        return []
+    urls: list[str] = []
+    for raw_html in raw_html_blocks:
+        soup = BeautifulSoup(raw_html, "html.parser")
+        for img in soup.find_all("img"):
+            raw_src = str(img.get("src") or img.get("data-src") or "").strip()
+            if not raw_src:
+                continue
+            candidate = html.unescape(urljoin(base_url, raw_src)) if base_url else html.unescape(raw_src)
+            if not candidate.startswith(("http://", "https://")):
+                continue
+            lower_c = candidate.lower()
+            if lower_c.endswith((".svg", ".gif", ".ico")) or any(
+                h in lower_c for h in _SKIP_HTML_IMAGE_HINTS
+            ):
+                continue
+            too_small = False
+            for dim_attr in ("width", "height"):
+                val = str(img.get(dim_attr) or "").strip()
+                if val.isdigit() and int(val) < 80:
+                    too_small = True
+                    break
+            if too_small:
+                continue
+            if candidate not in urls:
+                urls.append(candidate)
+                if len(urls) >= limit:
+                    return urls
+    return urls
 
 
 def _normalize_entry_href(raw_href: str) -> str:
@@ -70,7 +134,7 @@ def _normalize_entry_href(raw_href: str) -> str:
     return href
 
 
-def _extract_entry_text(entry) -> str:
+def _extract_entry_text_and_html(entry) -> tuple[str, list[str]]:
     contents = entry.get("content") or []
     raw_html_blocks: list[str] = []
     parts: list[str] = []
@@ -101,8 +165,12 @@ def _extract_entry_text(entry) -> str:
 
     if extra_links:
         link_block = "\n".join(extra_links)
-        return f"{body_text}\n{link_block}".strip()
-    return body_text
+        return f"{body_text}\n{link_block}".strip(), raw_html_blocks
+    return body_text, raw_html_blocks
+
+
+def _extract_entry_text(entry) -> str:
+    return _extract_entry_text_and_html(entry)[0]
 
 
 def _is_reddit_source(source: SourceRecord) -> bool:
@@ -139,6 +207,73 @@ class FeedPoller:
             self._client = httpx.AsyncClient(follow_redirects=True, timeout=30.0)
             self._owns_client = True
         return self._client
+
+    async def _download_post_images(
+        self, urls: list[str], *, prefix: str, max_images: int = 2
+    ) -> list[str]:
+        """Download up to max_images web images (<=5MB, 10s timeout) into tmp_media_dir."""
+        if not (self.settings.ocr_enabled and self.settings.ocr_download_web_images):
+            return []
+        if not urls or max_images <= 0:
+            return []
+
+        media_dir = Path(self.settings.tmp_media_dir).resolve()
+        media_dir.mkdir(parents=True, exist_ok=True)
+        safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix).strip("_")[:50] or "webimg"
+        client = self._get_client()
+        saved_paths: list[str] = []
+
+        for idx, url in enumerate(urls[:max_images]):
+            try:
+                async with client.stream(
+                    "GET",
+                    url,
+                    headers={"User-Agent": _BROWSER_RSS_HEADERS["User-Agent"]},
+                    timeout=10.0,
+                ) as resp:
+                    if resp.status_code != 200:
+                        continue
+                    ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                    if "svg" in ctype or "gif" in ctype:
+                        continue
+                    raw_cl = resp.headers.get("content-length")
+                    if raw_cl and raw_cl.isdigit() and int(raw_cl) > _MAX_WEB_IMAGE_BYTES:
+                        continue
+
+                    chunks: list[bytes] = []
+                    total_bytes = 0
+                    oversize = False
+                    async for chunk in resp.aiter_bytes():
+                        total_bytes += len(chunk)
+                        if total_bytes > _MAX_WEB_IMAGE_BYTES:
+                            oversize = True
+                            break
+                        chunks.append(chunk)
+                    if oversize or not chunks:
+                        continue
+                    data = b"".join(chunks)
+
+                is_jpeg = data.startswith(b"\xff\xd8\xff")
+                is_png = data.startswith(b"\x89PNG\r\n\x1a\n")
+                is_webp = len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+                has_img_header = ctype.startswith("image/")
+                if not (has_img_header or is_jpeg or is_png or is_webp):
+                    continue
+
+                if is_png or ctype == "image/png":
+                    ext = ".png"
+                elif is_webp or ctype == "image/webp":
+                    ext = ".webp"
+                else:
+                    ext = ".jpg"
+
+                digest = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()[:8]
+                dest = media_dir / f"{safe_prefix}_{idx}_{digest}{ext}"
+                dest.write_bytes(data)
+                saved_paths.append(str(dest))
+            except Exception as exc:
+                logger.debug("Download web image failed ({}): {}", url[:80], exc)
+        return saved_paths
 
     async def close(self) -> None:
         """Close owned HTTP client."""
@@ -328,8 +463,28 @@ class FeedPoller:
                 continue
 
             title = str(entry.get("title") or "").strip()
-            content = _extract_entry_text(entry)
+            content, raw_html_blocks = _extract_entry_text_and_html(entry)
             link = str(entry.get("link") or "").strip()
+
+            media_paths: list[str] = []
+            if (
+                is_rsshub
+                and self.settings.ocr_enabled
+                and self.settings.ocr_download_web_images
+                and count_non_url_alnum_cjk(f"{title}\n{content}") < self.settings.ocr_trigger_max_text_chars
+            ):
+                img_urls = _extract_html_image_urls(
+                    raw_html_blocks,
+                    base_url=link or source.identifier,
+                    limit=self.settings.ocr_max_images_per_post,
+                )
+                if img_urls:
+                    media_paths = await self._download_post_images(
+                        img_urls,
+                        prefix=f"rss_{source.id}_{hashlib.sha1(ext_id.encode('utf-8', errors='ignore')).hexdigest()[:8]}",
+                        max_images=self.settings.ocr_max_images_per_post,
+                    )
+
             raw_post = RawPost(
                 source_id=source.id,
                 source_type=source.type,
@@ -338,7 +493,7 @@ class FeedPoller:
                 title=title,
                 content=content,
                 url=link,
-                media_paths=[],
+                media_paths=media_paths,
                 published_at=_parse_entry_datetime(entry),
                 force_reprocess=(force_latest > 0),
                 notify_chat_id=notify_chat_id if force_latest > 0 else None,
@@ -437,15 +592,38 @@ class FeedPoller:
                 if extra_links:
                     content = f"{content}\n" + "\n".join(extra_links)
 
-            if not content.strip():
+            photo_urls = _extract_tg_photo_urls(
+                node, limit=self.settings.ocr_max_images_per_post
+            )
+            should_fetch_images = (
+                bool(photo_urls)
+                and self.settings.ocr_enabled
+                and self.settings.ocr_download_web_images
+                and count_non_url_alnum_cjk(content) < self.settings.ocr_trigger_max_text_chars
+            )
+            if not content.strip() and not should_fetch_images:
                 continue
+
+            media_paths: list[str] = []
+            if should_fetch_images:
+                media_paths = await self._download_post_images(
+                    photo_urls,
+                    prefix=f"tgweb_{source.id}_{msg_id}",
+                    max_images=self.settings.ocr_max_images_per_post,
+                )
+                if not content.strip() and not media_paths:
+                    continue
 
             time_el = node.select_one("time[datetime]")
             published = now_utc7()
             if time_el and time_el.get("datetime"):
                 published = to_utc7(str(time_el["datetime"])) or now_utc7()
 
-            first_line = content.splitlines()[0].strip()[:180]
+            first_line = (
+                content.splitlines()[0].strip()[:180]
+                if content.strip()
+                else ""
+            )
             raw_post = RawPost(
                 source_id=source.id,
                 source_type="telegram",
@@ -454,7 +632,7 @@ class FeedPoller:
                 title=first_line,
                 content=content,
                 url=f"https://t.me/{data_post}",
-                media_paths=[],
+                media_paths=media_paths,
                 published_at=published,
                 force_reprocess=(force_latest > 0),
                 notify_chat_id=notify_chat_id if force_latest > 0 else None,

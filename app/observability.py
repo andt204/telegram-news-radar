@@ -311,6 +311,60 @@ class RadarTracer:
             return redact_secrets(f"{type(final_error).__name__}: {str(final_error)[:400]}")
         return ""
 
+    def _emit_llm_attempt_spans(
+        self,
+        parent_ctx: Any,
+        attempts: list[AttemptRecord],
+        *,
+        p_start: int,
+        p_end: int,
+    ) -> None:
+        if self._tracer is None or set_span_in_context is None:
+            return
+        for attempt in attempts:
+            a_start = max(p_start, attempt.start_ns or p_start)
+            a_end = max(a_start + 1, attempt.end_ns or p_end)
+            child_attrs: dict[str, Any] = {
+                "openinference.span.kind": "LLM",
+                "llm.model_name": attempt.model,
+                "llm.provider": attempt.provider_label,
+                "gen_ai.system": attempt.provider_label,
+                "gen_ai.request.model": attempt.model,
+                "gen_ai.response.model": attempt.response_model or attempt.model,
+                "gen_ai.usage.input_tokens": int(attempt.input_tokens),
+                "gen_ai.usage.output_tokens": int(attempt.output_tokens),
+                "llm.token_count.prompt": int(attempt.input_tokens),
+                "llm.token_count.completion": int(attempt.output_tokens),
+                "llm.token_count.total": int(attempt.total_tokens),
+                "llm.token_count.prompt_details.cache_read": int(attempt.cache_read_tokens),
+                "llm.token_count.completion_details.reasoning": int(attempt.reasoning_tokens),
+                "radar.host": attempt.host,
+                "radar.is_fallback": bool(attempt.is_fallback),
+                "radar.attempt_status": attempt.status,
+            }
+            if attempt.status_code is not None:
+                child_attrs["http.status_code"] = int(attempt.status_code)
+            if attempt.error_preview:
+                child_attrs["error.type"] = attempt.error_type or "Error"
+                child_attrs["error.message"] = redact_secrets(attempt.error_preview)
+
+            child_span = self._tracer.start_span(
+                f"llm.{attempt.model}",
+                context=parent_ctx,
+                start_time=a_start,
+                attributes=child_attrs,
+            )
+            if attempt.status != "ok":
+                child_span.set_status(
+                    Status(
+                        StatusCode.ERROR,
+                        redact_secrets(attempt.error_preview or attempt.status)[:200],
+                    )
+                )
+            else:
+                child_span.set_status(Status(StatusCode.OK))
+            child_span.end(end_time=a_end)
+
     def emit_post_trace(
         self,
         post: RawPost,
@@ -355,6 +409,11 @@ class RadarTracer:
                 root_attrs["radar.rule_action"] = post.rule_action
                 root_attrs["radar.rule_reason"] = post.rule_reason
                 root_attrs["radar.rule_stage"] = post.rule_stage
+            if post.ocr_used:
+                root_attrs["radar.ocr_used"] = True
+                root_attrs["radar.ocr_lang"] = post.ocr_lang
+                root_attrs["radar.ocr_chars"] = int(post.ocr_chars)
+                root_attrs["radar.ocr_ms"] = int(post.ocr_ms)
 
             root_span = self._tracer.start_span(
                 "radar.analyze_post",
@@ -362,50 +421,7 @@ class RadarTracer:
                 attributes=root_attrs,
             )
             parent_ctx = set_span_in_context(root_span)
-
-            for attempt in attempts:
-                a_start = max(p_start, attempt.start_ns or p_start)
-                a_end = max(a_start + 1, attempt.end_ns or p_end)
-                child_attrs: dict[str, Any] = {
-                    "openinference.span.kind": "LLM",
-                    "llm.model_name": attempt.model,
-                    "llm.provider": attempt.provider_label,
-                    "gen_ai.system": attempt.provider_label,
-                    "gen_ai.request.model": attempt.model,
-                    "gen_ai.response.model": attempt.response_model or attempt.model,
-                    "gen_ai.usage.input_tokens": int(attempt.input_tokens),
-                    "gen_ai.usage.output_tokens": int(attempt.output_tokens),
-                    "llm.token_count.prompt": int(attempt.input_tokens),
-                    "llm.token_count.completion": int(attempt.output_tokens),
-                    "llm.token_count.total": int(attempt.total_tokens),
-                    "llm.token_count.prompt_details.cache_read": int(attempt.cache_read_tokens),
-                    "llm.token_count.completion_details.reasoning": int(attempt.reasoning_tokens),
-                    "radar.host": attempt.host,
-                    "radar.is_fallback": bool(attempt.is_fallback),
-                    "radar.attempt_status": attempt.status,
-                }
-                if attempt.status_code is not None:
-                    child_attrs["http.status_code"] = int(attempt.status_code)
-                if attempt.error_preview:
-                    child_attrs["error.type"] = attempt.error_type or "Error"
-                    child_attrs["error.message"] = redact_secrets(attempt.error_preview)
-
-                child_span = self._tracer.start_span(
-                    f"llm.{attempt.model}",
-                    context=parent_ctx,
-                    start_time=a_start,
-                    attributes=child_attrs,
-                )
-                if attempt.status != "ok":
-                    child_span.set_status(
-                        Status(
-                            StatusCode.ERROR,
-                            redact_secrets(attempt.error_preview or attempt.status)[:200],
-                        )
-                    )
-                else:
-                    child_span.set_status(Status(StatusCode.OK))
-                child_span.end(end_time=a_end)
+            self._emit_llm_attempt_spans(parent_ctx, attempts, p_start=p_start, p_end=p_end)
 
             if final_error is not None:
                 root_span.set_status(
@@ -420,6 +436,86 @@ class RadarTracer:
             return True
         except Exception as exc:
             logger.debug("RadarTracer emit failed (ignored): {}", exc)
+            return False
+
+    def emit_batch_triage_trace(
+        self,
+        posts: list[RawPost],
+        *,
+        attempts: list[AttemptRecord],
+        kept_indices: set[int] | None = None,
+        mode: str = "shadow",
+        final_error: Exception | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> bool:
+        """Emit parent CHAIN + child LLM spans for Stage-1 batch triage screening."""
+        if not self.enabled or self._tracer is None:
+            return False
+        try:
+            now_ns = time.time_ns()
+            p_start = start_ns or (attempts[0].start_ns if attempts else now_ns)
+            p_end = max(p_start + 1, end_ns or (attempts[-1].end_ns if attempts else now_ns))
+
+            batch_size = len(posts)
+            kept_valid = sorted(i for i in (kept_indices or set()) if 0 <= i < batch_size)
+            kept_count = len(kept_valid)
+            dropped_count = 0 if final_error is not None else max(0, batch_size - kept_count)
+
+            preview_lines = [
+                f"[{i}] {p.source_name}: {(p.title or p.content or '-')[:90]}"
+                for i, p in enumerate(posts)
+            ]
+            input_preview = redact_secrets("\n".join(preview_lines)[: self.preview_max_chars * 2])
+            if final_error is not None:
+                output_preview = redact_secrets(f"{type(final_error).__name__}: {str(final_error)[:400]}")
+            else:
+                output_preview = redact_secrets(
+                    json.dumps(
+                        {
+                            "mode": mode,
+                            "kept_indices": kept_valid,
+                            "kept_count": kept_count,
+                            "dropped_count": dropped_count,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            root_attrs: dict[str, Any] = {
+                "openinference.span.kind": "CHAIN",
+                "radar.trace_reason": "batch_triage",
+                "radar.batch_size": batch_size,
+                "radar.batch_kept_count": kept_count,
+                "radar.batch_dropped_count": dropped_count,
+                "radar.batch_mode": mode,
+                "radar.attempt_count": len(attempts),
+                "input.value": input_preview,
+                "input.mime_type": "text/plain",
+                "output.value": output_preview,
+                "output.mime_type": "application/json" if final_error is None else "text/plain",
+            }
+            root_span = self._tracer.start_span(
+                "radar.batch_triage",
+                start_time=p_start,
+                attributes=root_attrs,
+            )
+            parent_ctx = set_span_in_context(root_span)
+            self._emit_llm_attempt_spans(parent_ctx, attempts, p_start=p_start, p_end=p_end)
+
+            if final_error is not None:
+                root_span.set_status(
+                    Status(
+                        StatusCode.ERROR,
+                        redact_secrets(f"{type(final_error).__name__}: {final_error}")[:200],
+                    )
+                )
+            else:
+                root_span.set_status(Status(StatusCode.OK))
+            root_span.end(end_time=p_end)
+            return True
+        except Exception as exc:
+            logger.debug("RadarTracer batch_triage emit failed (ignored): {}", exc)
             return False
 
     def emit_rule_drop_trace(
@@ -449,24 +545,30 @@ class RadarTracer:
                     ensure_ascii=False,
                 )
             )
+            drop_attrs: dict[str, Any] = {
+                "openinference.span.kind": "CHAIN",
+                "radar.source": post.source_name,
+                "radar.source_type": post.source_type,
+                "radar.post_id": post.external_id,
+                "radar.trace_reason": "rule_drop",
+                "radar.rule_mode": mode or post.rule_mode or "enforce",
+                "radar.rule_action": decision.action,
+                "radar.rule_reason": decision.reason,
+                "radar.rule_stage": decision.stage,
+                "input.value": self._build_input_preview(post),
+                "input.mime_type": "text/plain",
+                "output.value": output_payload,
+                "output.mime_type": "application/json",
+            }
+            if post.ocr_used:
+                drop_attrs["radar.ocr_used"] = True
+                drop_attrs["radar.ocr_lang"] = post.ocr_lang
+                drop_attrs["radar.ocr_chars"] = int(post.ocr_chars)
+                drop_attrs["radar.ocr_ms"] = int(post.ocr_ms)
             span = self._tracer.start_span(
                 "radar.rule_drop",
                 start_time=now_ns,
-                attributes={
-                    "openinference.span.kind": "CHAIN",
-                    "radar.source": post.source_name,
-                    "radar.source_type": post.source_type,
-                    "radar.post_id": post.external_id,
-                    "radar.trace_reason": "rule_drop",
-                    "radar.rule_mode": mode or post.rule_mode or "enforce",
-                    "radar.rule_action": decision.action,
-                    "radar.rule_reason": decision.reason,
-                    "radar.rule_stage": decision.stage,
-                    "input.value": self._build_input_preview(post),
-                    "input.mime_type": "text/plain",
-                    "output.value": output_payload,
-                    "output.mime_type": "application/json",
-                },
+                attributes=drop_attrs,
             )
             span.set_status(Status(StatusCode.OK))
             span.end(end_time=now_ns + 1)

@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS watch_items (
     description TEXT NOT NULL,
     exclude_rules TEXT NOT NULL DEFAULT '',
     negative_examples TEXT NOT NULL DEFAULT '[]',
+    rule_profile TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'digest_only', 'paused')),
     target_thread_id INTEGER,
     created_at TEXT NOT NULL
@@ -172,6 +173,13 @@ class Database:
         await self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_posts_rule_action ON posts(rule_action, created_at);"
         )
+
+        watch_cursor = await self._conn.execute("PRAGMA table_info(watch_items)")
+        watch_cols = {row["name"] for row in await watch_cursor.fetchall()}
+        if "rule_profile" not in watch_cols:
+            await self._conn.execute(
+                "ALTER TABLE watch_items ADD COLUMN rule_profile TEXT NOT NULL DEFAULT '{}'"
+            )
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -189,6 +197,7 @@ class Database:
         default_mode = settings.default_filter_mode if settings else "strict"
         default_threshold = str(settings.default_relevance_threshold if settings else 7)
         default_rule_mode = settings.rule_filter_mode if settings else "shadow"
+        default_batch_triage_mode = settings.batch_triage_mode if settings else "shadow"
         digest_hour = str(settings.digest_hour if settings else 21)
         digest_minute = str(settings.digest_minute if settings else 0)
 
@@ -198,6 +207,7 @@ class Database:
                 ("filter_mode", default_mode),
                 ("relevance_threshold", default_threshold),
                 ("rule_filter_mode", default_rule_mode),
+                ("batch_triage_mode", default_batch_triage_mode),
                 ("digest_hour", digest_hour),
                 ("digest_minute", digest_minute),
             ],

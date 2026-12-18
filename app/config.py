@@ -81,6 +81,11 @@ class Settings(BaseSettings):
     default_filter_mode: Literal["strict", "broad"] = "strict"
     default_relevance_threshold: int = Field(default=7, ge=1, le=10)
     rule_filter_mode: Literal["off", "shadow", "enforce"] = "shadow"
+    batch_triage_mode: Literal["off", "shadow", "enforce"] = "shadow"
+    batch_triage_size: int = Field(default=15, ge=3, le=25)
+    batch_triage_min_items: int = Field(default=3, ge=2, le=25)
+    batch_triage_window_sec: float = Field(default=8.0, ge=0.0, le=60.0)
+    batch_triage_preview_chars: int = Field(default=240, ge=80, le=1000)
     digest_hour: int = Field(default=21, ge=0, le=23)
     digest_minute: int = Field(default=0, ge=0, le=59)
     timezone: str = "Asia/Ho_Chi_Minh"
@@ -93,6 +98,15 @@ class Settings(BaseSettings):
     ai_min_interval_sec: float = Field(default=6.5, ge=0.0, le=120.0)
     ai_quota_cooldown_sec: float = Field(default=600.0, ge=0.0, le=86400.0)
     rsshub_base_url: str = ""
+
+    # Local Image OCR (RapidOCR ONNX)
+    ocr_enabled: bool = False
+    ocr_download_web_images: bool = True
+    ocr_trigger_max_text_chars: int = Field(default=80, ge=0, le=1000)
+    ocr_max_images_per_post: int = Field(default=2, ge=1, le=5)
+    ocr_min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
+    ocr_max_image_side: int = Field(default=1280, ge=320, le=4096)
+    ocr_drop_empty_image_posts: bool = True
 
     # Observability & AI Budget Control
     otel_enabled: bool = True

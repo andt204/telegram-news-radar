@@ -266,6 +266,7 @@ class PostRepository:
             WHERE datetime(created_at) >= datetime(?)
               AND delivery_status != 'cold_start'
               AND rule_action != ''
+              AND rule_stage != 'batch_triage'
             """,
             (min_score, min_score, cutoff),
         )
@@ -277,6 +278,7 @@ class PostRepository:
             WHERE datetime(created_at) >= datetime(?)
               AND delivery_status != 'cold_start'
               AND rule_action IN ('drop', 'shadow_drop')
+              AND rule_stage != 'batch_triage'
             GROUP BY rule_action, rule_reason
             ORDER BY cnt DESC
             LIMIT 8
@@ -292,6 +294,37 @@ class PostRepository:
             "shadow_misses": int((agg["shadow_misses"] if agg else 0) or 0),
             "high_value_total": int((agg["high_value_total"] if agg else 0) or 0),
             "by_reason": reasons,
+        }
+
+    async def get_triage_stats(
+        self, *, hours: int = 24, min_score: int = 7
+    ) -> dict[str, int]:
+        """Summarize Stage-1 batch triage drops and shadow disagreements."""
+        cutoff = (now_utc7() - timedelta(hours=hours)).isoformat()
+        cur = await self.db.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN rule_action = 'drop' THEN 1 ELSE 0 END) AS dropped,
+                SUM(CASE WHEN rule_action = 'shadow_drop' THEN 1 ELSE 0 END) AS shadow_dropped,
+                SUM(
+                    CASE WHEN rule_action = 'shadow_drop'
+                          AND (delivery_status IN ('sent', 'queued_digest') OR relevance_score >= ?)
+                    THEN 1 ELSE 0 END
+                ) AS shadow_misses
+            FROM posts
+            WHERE datetime(created_at) >= datetime(?)
+              AND delivery_status != 'cold_start'
+              AND rule_stage = 'batch_triage'
+            """,
+            (min_score, cutoff),
+        )
+        row = await cur.fetchone()
+        return {
+            "total": int((row["total"] if row else 0) or 0),
+            "dropped": int((row["dropped"] if row else 0) or 0),
+            "shadow_dropped": int((row["shadow_dropped"] if row else 0) or 0),
+            "shadow_misses": int((row["shadow_misses"] if row else 0) or 0),
         }
 
     async def get_shadow_misses(

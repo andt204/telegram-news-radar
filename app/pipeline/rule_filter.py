@@ -7,9 +7,18 @@ import re
 import unicodedata
 from urllib.parse import urlparse
 
+from typing import Any
+
 from rapidfuzz import fuzz
 
-from app.models.schemas import FilterMode, RawPost, RuleAction, RuleMode, WatchItemRecord
+from app.models.schemas import (
+    FilterMode,
+    RawPost,
+    RuleAction,
+    RuleMode,
+    WatchItemRecord,
+    WatchRuleProfile,
+)
 
 # Sources already pre-filtered cleanly upstream by topic/intent; fast-pass when any Watchlist is on.
 DEFAULT_FAST_PASS_SOURCES: tuple[str, ...] = (
@@ -590,6 +599,12 @@ def any_term_matches(lowered: str, folded: str, terms: tuple[str, ...] | list[st
     return None
 
 
+def count_non_url_alnum_cjk(text: str) -> int:
+    """Count alphanumeric and CJK characters excluding HTTP/HTTPS URLs."""
+    non_url = _URL_RE.sub("", text or "")
+    return len(_ALNUM_OR_CJK_RE.findall(non_url))
+
+
 def _count_alnum_cjk(text: str) -> int:
     return len(_ALNUM_OR_CJK_RE.findall(text))
 
@@ -876,6 +891,8 @@ _CURATED_MATCHERS = {
     "goi_gemini": _match_goi_gemini,
 }
 
+CURATED_WATCH_SLUGS = frozenset(_CURATED_MATCHERS.keys())
+
 _CONSUMER_SLUGS = frozenset(
     {
         "quan_ao_tap_gym",
@@ -890,10 +907,47 @@ _CONSUMER_SLUGS = frozenset(
 )
 
 
+def is_image_only_post(post: RawPost, title_override: str | None = None) -> bool:
+    """Return True when post has image media and <40 alphanumeric/CJK characters of text."""
+    if post.ocr_used or post.ocr_empty:
+        return False
+    if not post.media_paths:
+        return False
+    raw_title = (title_override if title_override is not None else post.title) or ""
+    raw_content = post.content or ""
+    combined_raw = f"{raw_title}\n{raw_content}".strip()
+    non_url_text = _URL_RE.sub("", combined_raw).strip()
+    return _count_alnum_cjk(non_url_text) < 40
+
+
+def _match_compiled_profile(
+    profile: WatchRuleProfile | dict[str, Any], lowered: str, folded: str
+) -> list[str]:
+    """Evaluate an LLM-compiled rule profile: exclude_terms first, then strong_phrases or entities+signals."""
+    prof = (
+        profile
+        if isinstance(profile, WatchRuleProfile)
+        else WatchRuleProfile.model_validate(profile)
+    )
+    if prof.exclude_terms and any_term_matches(lowered, folded, prof.exclude_terms):
+        return []
+    strong = any_term_matches(lowered, folded, prof.strong_phrases)
+    if strong:
+        return [f"compiled_strong:{strong}"]
+    ent = any_term_matches(lowered, folded, prof.entities)
+    if ent:
+        sig = any_term_matches(lowered, folded, prof.signals)
+        if sig:
+            return [f"compiled_entity:{ent}", f"compiled_signal:{sig}"]
+    return []
+
+
 def _match_watch(watch: WatchItemRecord, lowered: str, folded: str) -> list[str]:
     slug = watch.slug.strip().lower()
     if slug in _CURATED_MATCHERS:
         return _CURATED_MATCHERS[slug](lowered, folded)
+    if watch.rule_profile is not None and watch.rule_profile.is_usable():
+        return _match_compiled_profile(watch.rule_profile, lowered, folded)
     if slug in _CONSUMER_SLUGS:
         return _match_consumer_watch(slug, lowered, folded)
     return _match_dynamic_watch(watch, lowered, folded)
@@ -908,6 +962,7 @@ def evaluate_rule_filter(
     allow_sources: list[str] | None = None,
     is_open_preferred_topic: bool = False,
     title_override: str | None = None,
+    drop_empty_image_posts: bool = True,
 ) -> RuleDecision:
     """Evaluate pre-AI hygiene, source policy, and multi-language Watchlist Signal Gate."""
     if mode == "off":
@@ -932,7 +987,7 @@ def evaluate_rule_filter(
     non_url_text = _URL_RE.sub("", combined_raw).strip()
 
     # Layer 0: Image-only Telegram/feed deal cards pass straight to AI/vision.
-    if post.media_paths and _count_alnum_cjk(non_url_text) < 40:
+    if is_image_only_post(post, title_override=title_override):
         return RuleDecision(
             action="pass",
             would_drop=False,
@@ -961,6 +1016,9 @@ def evaluate_rule_filter(
         )
 
     # Layer 1: Hygiene (noise/digest/chatter) applies regardless of strict vs broad.
+    if post.ocr_empty and drop_empty_image_posts:
+        return _drop("hygiene", "hygiene:ocr_empty_image")
+
     if _LINUXDO_DIGEST_RE.search(combined_raw):
         return _drop("hygiene", "hygiene:linuxdo_digest")
 

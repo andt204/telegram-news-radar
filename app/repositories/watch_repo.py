@@ -2,10 +2,11 @@
 
 import json
 import re
+from typing import Any
 import unicodedata
 
 from app.models.database import Database, utc_now_iso
-from app.models.schemas import WatchItemRecord, WatchStatus
+from app.models.schemas import WatchItemRecord, WatchRuleProfile, WatchStatus
 
 _STATUS_CYCLE: dict[WatchStatus, WatchStatus] = {
     "active": "digest_only",
@@ -31,6 +32,20 @@ def _row_to_watch(row) -> WatchItemRecord:
     except json.JSONDecodeError:
         neg_examples = []
 
+    rule_profile: WatchRuleProfile | None = None
+    row_keys = set(row.keys())
+    if "rule_profile" in row_keys:
+        raw_profile = row["rule_profile"]
+        if isinstance(raw_profile, str) and raw_profile.strip() and raw_profile.strip() != "{}":
+            try:
+                parsed = json.loads(raw_profile)
+                if isinstance(parsed, dict) and parsed:
+                    candidate = WatchRuleProfile.model_validate(parsed)
+                    if candidate.is_usable() or candidate.exclude_terms:
+                        rule_profile = candidate
+            except Exception:
+                rule_profile = None
+
     return WatchItemRecord(
         id=row["id"],
         slug=row["slug"],
@@ -41,6 +56,7 @@ def _row_to_watch(row) -> WatchItemRecord:
         status=row["status"],
         target_thread_id=row["target_thread_id"],
         created_at=row["created_at"],
+        rule_profile=rule_profile,
     )
 
 
@@ -203,3 +219,25 @@ class WatchRepository:
         )
         await self.db.conn.commit()
         return True
+
+    async def update_rule_profile(
+        self,
+        watch_id: int,
+        profile_dict: dict[str, Any] | WatchRuleProfile | None,
+    ) -> WatchItemRecord | None:
+        """Persist compiled rule profile JSON for a Watchlist item."""
+        if profile_dict is None:
+            payload: dict[str, Any] = {}
+        elif isinstance(profile_dict, WatchRuleProfile):
+            payload = profile_dict.model_dump()
+        elif isinstance(profile_dict, dict):
+            payload = WatchRuleProfile.model_validate(profile_dict).model_dump() if profile_dict else {}
+        else:
+            payload = {}
+
+        await self.db.conn.execute(
+            "UPDATE watch_items SET rule_profile = ? WHERE id = ?",
+            (json.dumps(payload, ensure_ascii=False), watch_id),
+        )
+        await self.db.conn.commit()
+        return await self.get_by_id(watch_id)
