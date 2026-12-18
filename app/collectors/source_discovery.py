@@ -6,6 +6,8 @@ from bs4 import BeautifulSoup
 import feedparser
 import httpx
 
+from app.repositories.source_repo import _map_social_url_to_rsshub
+
 _FEED_CONTENT_TYPES = (
     "application/rss+xml",
     "application/atom+xml",
@@ -39,15 +41,75 @@ def _extract_feed_title(body: str) -> str | None:
     return cleaned or None
 
 
+_SHARE_RESOLVE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+
+async def _resolve_facebook_share_to_rsshub(
+    url: str,
+    client: httpx.AsyncClient,
+    *,
+    rsshub_base_url: str,
+    timeout: float,
+) -> str:
+    """Resolve facebook.com/share/... 302 redirects into local RSSHub routes when possible."""
+    base = (rsshub_base_url or "").strip().rstrip("/")
+    if not base:
+        return url
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    for prefix in ("www.", "m.", "mobile.", "web."):
+        if host.startswith(prefix):
+            host = host[len(prefix) :]
+    if host not in {"facebook.com", "fb.com"} or not parsed.path.lower().startswith("/share/"):
+        return url
+
+    try:
+        resp = await client.get(
+            url,
+            follow_redirects=False,
+            headers=_SHARE_RESOLVE_HEADERS,
+            timeout=timeout,
+        )
+    except httpx.HTTPError:
+        return url
+
+    if 300 <= resp.status_code < 400:
+        location = (resp.headers.get("location") or "").strip()
+        if location:
+            resolved_url = urljoin(url, location)
+            mapped = _map_social_url_to_rsshub(resolved_url, base)
+            if mapped is not None:
+                return mapped.identifier
+    return url
+
+
 async def discover_feed_url(
     url: str,
     client: httpx.AsyncClient,
     timeout: float = 12.0,
+    rsshub_base_url: str = "",
 ) -> tuple[str, str | None]:
     """Resolve an RSS/Atom feed URL from a direct feed or website homepage URL.
 
     Returns (feed_url, optional_site_title). Raises ValueError if no feed is found.
     """
+    if rsshub_base_url:
+        url = await _resolve_facebook_share_to_rsshub(
+            url, client, rsshub_base_url=rsshub_base_url, timeout=timeout
+        )
+
     parsed_input = urlparse(url)
     eff_timeout = (
         max(timeout, 35.0)

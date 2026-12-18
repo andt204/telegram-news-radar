@@ -8,6 +8,7 @@ import html
 from pathlib import Path
 import re
 from time import monotonic
+from typing import Any
 from urllib.parse import parse_qs, quote_plus, urljoin, urlparse
 
 from bs4 import BeautifulSoup
@@ -201,6 +202,8 @@ class FeedPoller:
         self._is_userbot_running = is_userbot_running
         self._reddit_lock = asyncio.Lock()
         self._last_reddit_fetch_mono = 0.0
+        self._gnews_lock = asyncio.Lock()
+        self._last_gnews_fetch_mono = 0.0
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -281,13 +284,22 @@ class FeedPoller:
             await self._client.aclose()
             self._client = None
 
-    async def _respect_reddit_rate_limit(self) -> None:
-        async with self._reddit_lock:
+    async def _respect_rate_limit(
+        self, lock: asyncio.Lock, last_attr: str, min_interval_sec: float
+    ) -> None:
+        async with lock:
             now = monotonic()
-            elapsed = now - self._last_reddit_fetch_mono
-            if self._last_reddit_fetch_mono > 0 and elapsed < 3.0:
-                await asyncio.sleep(3.0 - elapsed)
-            self._last_reddit_fetch_mono = monotonic()
+            last_fetch = float(getattr(self, last_attr, 0.0))
+            elapsed = now - last_fetch
+            if last_fetch > 0 and elapsed < min_interval_sec:
+                await asyncio.sleep(min_interval_sec - elapsed)
+            setattr(self, last_attr, monotonic())
+
+    async def _respect_reddit_rate_limit(self) -> None:
+        await self._respect_rate_limit(self._reddit_lock, "_last_reddit_fetch_mono", 3.0)
+
+    async def _respect_gnews_rate_limit(self) -> None:
+        await self._respect_rate_limit(self._gnews_lock, "_last_gnews_fetch_mono", 2.5)
 
     async def poll_due_sources(self) -> int:
         """Poll all due RSS/Reddit sources, plus public Telegram channels if Userbot is offline."""
@@ -381,6 +393,9 @@ class FeedPoller:
             await self._respect_reddit_rate_limit()
 
         parsed_src_url = urlparse(source.identifier)
+        is_gnews = (parsed_src_url.hostname or "").lower() == "news.google.com"
+        if is_gnews:
+            await self._respect_gnews_rate_limit()
         rsshub_base = (self.settings.rsshub_base_url or "").strip().rstrip("/").lower()
         is_rsshub = (parsed_src_url.hostname or "").lower() in {"127.0.0.1", "localhost"} or (
             bool(rsshub_base) and source.identifier.strip().lower().startswith(rsshub_base)

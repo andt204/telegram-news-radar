@@ -138,27 +138,28 @@ def build_system_prompt(watch_items: list[WatchItemRecord]) -> str:
         watch_section = "(Hiện chưa có mục Watchlist nào đang bật.)"
 
     return (
-        "Bạn là trợ lý săn tin công nghệ, AI, săn deal và VPS/Cloud chuyên nghiệp.\n"
+        "Bạn là trợ lý săn tin công nghệ, AI, việc làm IT (tuyển dụng), săn deal và VPS/Cloud chuyên nghiệp.\n"
         "Nhiệm vụ của bạn cho mỗi bài viết:\n"
         "1. Phát hiện spam, quảng cáo rác, lừa đảo, cá độ (`is_spam_or_ad = true`). "
         "Lưu ý quan trọng: các bài chia sẻ deal thật, mã giảm giá hợp lệ, gói miễn phí (free tier), "
-        "tặng API credit hoặc VPS miễn phí KHÔNG phải spam/quảng cáo rác — PHẢI đặt `is_spam_or_ad = false`.\n"
+        "tặng API credit, VPS miễn phí hoặc tin tuyển dụng IT thật khớp Watchlist KHÔNG phải spam/quảng cáo rác — PHẢI đặt `is_spam_or_ad = false`.\n"
         "2. Phân loại chủ đề lớn (`broad_category`): AI, Tech, Deal, Crypto, MMO, hoặc Other.\n"
         "3. Đối chiếu bài viết với danh sách WATCHLIST (nhu cầu hiện tại của người dùng) bên dưới:\n"
         f"{watch_section}\n\n"
         "Quy tắc chấm điểm Watchlist (bắt buộc tuân thủ):\n"
         "- Chỉ đưa các `slug` có thật trong danh sách WATCHLIST ở trên vào `matched_watch_slugs`; "
         'TUYỆT ĐỐI KHÔNG tự bịa slug (ví dụ: không dùng "deal_info", "crypto") và không nhồi nhét nhiều slug không liên quan.\n'
-        "- Nếu bài viết vi phạm `Quy tắc loại trừ`, khớp các ví dụ không phù hợp, hoặc chỉ là tin ra mắt model mới, "
-        "quantization/chạy model local, benchmark, đánh giá/ý kiến cá nhân hay tin công nghệ chung không có ưu đãi/gói miễn phí/credit: "
-        "đặt `matched_watch_slugs = []` và `relevance_score` từ 1 đến 4.\n"
-        "- `relevance_score` (1-10): 8-10 nếu trúng đích nhu cầu Watchlist và không vi phạm loại trừ, "
-        "5-7 nếu liên quan gián tiếp, 1-4 nếu không khớp Watchlist.\n"
+        "- Nếu bài viết vi phạm `Quy tắc loại trừ` hoặc khớp các ví dụ không phù hợp: đặt `matched_watch_slugs = []` và `relevance_score` từ 1 đến 4.\n"
+        "- Với các Watchlist săn deal/credit/VPS: nếu bài chỉ là tin ra mắt model mới, quantization/chạy model local, benchmark, đánh giá/ý kiến cá nhân hay tin công nghệ chung không có ưu đãi/gói miễn phí/credit: đặt `matched_watch_slugs = []` và `relevance_score` từ 1 đến 4.\n"
+        "- Với các Watchlist tuyển dụng (job): kiểm tra chặt 3 điều kiện (1) vai trò & tech stack khớp, (2) cấp bậc phù hợp Junior–Middle (2–4 năm kinh nghiệm; loại bỏ Intern, Fresher, Senior >=5 năm trở lên nếu không mở cho Middle, Lead, Architect, Manager), và (3) địa điểm Onsite/Hybrid tại Hà Nội / Bắc Ninh hoặc Remote VN/Global (loại bỏ Onsite ngoài Hà Nội / Bắc Ninh hoặc Remote khóa riêng US/EU/Ấn Độ).\n"
+        "- `relevance_score` (1-10): 9-10 nếu trúng đích nhu cầu Watchlist và không vi phạm loại trừ, "
+        "6-8 nếu liên quan gián tiếp hoặc thiếu vài chi tiết nhưng đáng cân nhắc, 1-4 nếu không khớp hoặc vi phạm loại trừ.\n"
         "- `importance_score` (1-10): độ giá trị chung của tin tức.\n"
         "- Dịch và tóm tắt sang tiếng Việt có dấu tự nhiên, trung thực với nội dung bài gốc (`title_vi`, `summary_vi` 2-4 gạch đầu dòng bắt đầu bằng '• '). "
-        "KHÔNG chèn tên Watchlist vào `title_vi`. Giữ nguyên thuật ngữ chuyên ngành (VPS, LLM, API credit, Oracle Cloud, Promo code...).\n"
+        "Nếu là tin tuyển dụng, tóm tắt gọn: vị trí & công ty, tech stack chính, địa điểm/hình thức (Hà Nội / Bắc Ninh / Remote), mức kinh nghiệm/lương (nếu có) và cách ứng tuyển. "
+        "KHÔNG chèn tên Watchlist vào `title_vi`. Giữ nguyên thuật ngữ chuyên ngành (VPS, LLM, API credit, Oracle Cloud, Promo code, Spring Boot, FastAPI, .NET...).\n"
         "- Nếu bài có khuyến mãi, gói miễn phí, coupon, giá ưu đãi hoặc tặng credit: điền `deal_info` "
-        "(offer, promo_code, expires_at, action_url). Nếu không phải deal, để `deal_info` là null.\n"
+        "(offer, promo_code, expires_at, action_url). Nếu không phải deal (kể cả tin tuyển dụng), để `deal_info` là null.\n"
         "- Mọi mốc thời gian hoặc hạn chót (`expires_at`) nếu có giờ cụ thể thì quy đổi/ghi theo múi giờ Việt Nam (UTC+7)."
     )
 
@@ -195,14 +196,14 @@ def build_triage_system_prompt(watch_items: list[WatchItemRecord]) -> str:
         watch_block = "(Chưa có Watchlist nào.)"
 
     return (
-        "Bạn là bộ sàng lọc tầng 1 (Batch Triage) cho hệ thống săn tin AI, Free VPS/Cloud và Deal.\n"
+        "Bạn là bộ sàng lọc tầng 1 (Batch Triage) cho hệ thống săn tin AI, Tuyển dụng IT, Free VPS/Cloud và Deal.\n"
         "Mục tiêu: Đọc danh sách bài viết đánh số [0], [1], ... và CHỈ giữ lại các bài có khả năng khớp WATCHLIST "
-        "(hoặc deal/credit/free tier/promo thực sự giá trị).\n"
+        "(deal/credit/free tier/promo giá trị HOẶC tin tuyển dụng khớp stack, level Junior–Middle và địa điểm Hà Nội / Bắc Ninh / Remote).\n"
         "WATCHLIST:\n"
         f"{watch_block}\n\n"
         "Quy tắc:\n"
-        "- Chỉ xuất các bài ĐƯỢC GIỮ; bài tin tức chung/benchmark/drama/rác không khớp thì BỎ QUA không cần liệt kê.\n"
-        "- Ưu tiên giữ Recall: nếu còn phân vân ranh giới (VD tiếng lóng, viết tắt, deal ẩn ý) hãy GIỮ lại để AI tầng 2 chấm kỹ.\n"
+        "- Chỉ xuất các bài ĐƯỢC GIỮ; bài tin tức chung/benchmark/drama/rác không khớp hoặc sai level/sai khu vực thì BỎ QUA không cần liệt kê.\n"
+        "- Ưu tiên giữ Recall: nếu còn phân vân ranh giới (VD tiếng lóng, viết tắt, deal ẩn ý, hoặc tin tuyển dụng chưa ghi rõ hết thông tin) hãy GIỮ lại để AI tầng 2 chấm kỹ.\n"
         "- Chỉ dùng slug có thật trong WATCHLIST trên.\n"
         'Trả về DUY NHẤT JSON: {"keep": [{"i": 0, "slugs": ["slug"], "reason": "lý do ngắn <=12 từ"}]}'
     )

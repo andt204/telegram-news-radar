@@ -650,6 +650,8 @@ def _is_negative_example_hit(clean_title: str, watch: WatchItemRecord) -> bool:
 
 
 def _match_ai_plans(lowered: str, folded: str) -> list[str]:
+    if _is_clear_job_posting_without_promo(lowered, folded):
+        return []
     comp = any_term_matches(lowered, folded, _AI_STRONG_COMPOUNDS)
     if comp:
         return [f"ai_compound:{comp}"]
@@ -671,6 +673,8 @@ def _match_ai_plans(lowered: str, folded: str) -> list[str]:
 
 
 def _match_free_vps(lowered: str, folded: str) -> list[str]:
+    if _is_clear_job_posting_without_promo(lowered, folded):
+        return []
     comp = any_term_matches(lowered, folded, _VPS_STRONG_COMPOUNDS)
     if comp:
         return [f"vps_compound:{comp}"]
@@ -684,6 +688,8 @@ def _match_free_vps(lowered: str, folded: str) -> list[str]:
 
 
 def _match_goi_gemini(lowered: str, folded: str) -> list[str]:
+    if _is_clear_job_posting_without_promo(lowered, folded):
+        return []
     ent = any_term_matches(lowered, folded, _GEMINI_ENTITIES)
     if not ent:
         return []
@@ -692,6 +698,495 @@ def _match_goi_gemini(lowered: str, folded: str) -> list[str]:
     sig = any_term_matches(lowered, folded, _GEMINI_SIGNAL_TERMS)
     if sig:
         return [f"gemini_entity:{ent}", f"gemini_signal:{sig}"]
+    return []
+
+
+_JOB_SOURCE_HINTS: tuple[str, ...] = (
+    "linkedin jobs",
+    "linkedin posts: ai / llm engineer",
+    "linkedin posts: full-stack",
+    "itviec",
+    "topdev",
+    "topcv",
+    "weworkremotely",
+    "jobicy",
+)
+_JOB_INTENT_TERMS: tuple[str, ...] = (
+    "tuyen dung",
+    "tuyen gap",
+    "can tuyen",
+    "dang tuyen",
+    "mo tuyen",
+    "tin tuyen",
+    "viec lam",
+    "hiring",
+    "we're hiring",
+    "we are hiring",
+    "job opening",
+    "job openings",
+    "job description",
+    "job posting",
+    "job alert",
+    "job offer",
+    "job opportunity",
+    "job hn",
+    "job hanoi",
+    "hot job",
+    "hot jobs",
+    "it jobs",
+    "open role",
+    "open roles",
+    "open position",
+    "open positions",
+    "careers",
+    "career opportunity",
+    "jd",
+    "ung tuyen",
+    "apply now",
+    "apply here",
+    "apply via",
+    "apply at",
+    "how to apply",
+    "recruiting",
+    "recruitment",
+    "headhunt",
+    "thu nhap",
+    "muc luong",
+    "luong thang",
+    "luong up to",
+    "luong thoa thuan",
+    "salary",
+    "compensation",
+    "phuc loi",
+    "full-time",
+    "remote-jobs",
+    "linkedin.com/jobs",
+    "itviec",
+    "topdev",
+    "topcv",
+    "weworkremotely",
+    "jobicy",
+    "vi tri tuyen dung",
+    "can tim",
+    "co hoi nghe nghiep",
+    "gui cv",
+    "nop cv",
+    "send cv",
+    "onsite",
+    "onsite/hybrid",
+    "onsite / hybrid",
+    "hybrid work",
+    "hybrid working",
+    "lam viec hybrid",
+    "hinh thuc hybrid",
+)
+_JOB_DIRECT_TITLE_RE = re.compile(
+    r"(?<![a-z0-9])tuyen\s+(?:(?:gap|dung|them)\s+)?"
+    r"(?:(?:\d{1,2}|cac|nhieu)\s+)?"
+    r"(?:(?:ban|vi tri|nhan su)\s+)?"
+    r"(?:dev|developer|engineer|ky su|lap trinh|"
+    r"ai|backend|back-end|fullstack|full-stack|python|java|angular|react|middle|junior|senior|intern|fresher)\b"
+)
+_JOB_YOE_JUNIOR_MID_RE = re.compile(
+    r"(?<![0-9])[12]\s*[-–+]\s*(?:[234]\s*)?(?:nam|years?|yrs?)(?![a-z0-9])"
+)
+_JOB_PROMO_OVERRIDE_TERMS: tuple[str, ...] = (
+    "free api",
+    "free credit",
+    "free credits",
+    "free tier",
+    "api credit",
+    "api credits",
+    "free vps",
+    "always free",
+    "coupon",
+    "voucher",
+    "giveaway",
+    "promo code",
+    "giam gia",
+    "khuyen mai",
+    "workers ai",
+    "ai gateway",
+    "白嫖",
+    "公益站",
+    "免费额度",
+    "免费api",
+    "免费vps",
+    "送小鸡",
+)
+_JOB_PROMO_GUARD_CUES: tuple[str, ...] = (
+    "tuyen dung",
+    "ung tuyen",
+    "viec lam",
+    "we're hiring",
+    "we are hiring",
+    "recruiting",
+    "recruitment",
+    "headhunt",
+    "linkedin.com/jobs",
+    "itviec",
+    "weworkremotely",
+    "jobicy",
+    "lpa",
+    "ctc",
+    "fresher",
+    "thuc tap",
+    "mid-level",
+    "senior",
+    "tech lead",
+    "software engineer",
+    "ai engineer",
+    "backend engineer",
+    "fullstack engineer",
+    "full-stack engineer",
+)
+_JOB_EXPLICIT_MID_SIGNALS: tuple[str, ...] = (
+    "middle",
+    "mid-level",
+    "mid level",
+    "intermediate",
+    "mid/senior",
+    "middle/senior",
+    "middle, senior",
+    "middle - senior",
+    "2+ nam",
+    "2-4 nam",
+    "2 - 4 nam",
+    "3+ nam",
+    "2+ years",
+    "2-4 years",
+    "2 - 4 years",
+    "2 to 4 years",
+    "3+ years",
+)
+_JOB_JUNIOR_MID_SIGNALS: tuple[str, ...] = (
+    "junior",
+    *_JOB_EXPLICIT_MID_SIGNALS,
+)
+_JOB_INTERN_FRESHER_TERMS: tuple[str, ...] = (
+    "intern",
+    "internship",
+    "thuc tap",
+    "thuc tap sinh",
+    "fresher",
+    "trainee",
+    "graduate program",
+)
+_JOB_LEAD_HIGH_EXP_TERMS: tuple[str, ...] = (
+    "principal",
+    "staff engineer",
+    "staff software",
+    "distinguished",
+    "director",
+    "head of",
+    "vp of",
+    "cto",
+    "engineering manager",
+    "tech lead",
+    "tech leader",
+    "team lead",
+    "team leader",
+    "technical lead",
+    "truong nhom",
+    "lead engineer",
+    "lead developer",
+    "ai lead",
+    "solution architect",
+    "solutions architect",
+    "software architect",
+    "enterprise architect",
+    "5+ years",
+    "6+ years",
+    "7+ years",
+    "8+ years",
+    "10+ years",
+    "5+ nam",
+    "6+ nam",
+    "7+ nam",
+)
+_JOB_SENIOR_TERMS: tuple[str, ...] = ("senior", "sr")
+_JOB_FOREIGN_GEO_LOCKS: tuple[str, ...] = (
+    "lpa",
+    "ctc",
+    "bangalore",
+    "bengaluru",
+    "hyderabad",
+    "pune",
+    "mumbai",
+    "gurugram",
+    "gurgaon",
+    "noida",
+    "chennai",
+    "india only",
+    "us only",
+    "usa only",
+    "u.s. only",
+    "uk only",
+    "eu only",
+    "europe only",
+    "canada only",
+    "poland",
+    "germany only",
+    "us citizens",
+    "us citizen",
+    "w2 only",
+    "must reside in the us",
+    "must be based in the us",
+    "us-based only",
+    "united states only",
+    "latam only",
+    "emea only",
+    "north america only",
+    "americas only",
+    "european union",
+)
+_JOB_VN_HOME_TERMS: tuple[str, ...] = ("ha noi", "hanoi", "bac ninh", "vietnam", "viet nam")
+_JOB_NON_HANOI_ONSITE: tuple[str, ...] = (
+    "ho chi minh",
+    "tphcm",
+    "tp.hcm",
+    "tp hcm",
+    "hcm",
+    "hcmc",
+    "sai gon",
+    "saigon",
+    "da nang",
+    "danang",
+    "binh duong",
+    "can tho",
+    "hai phong",
+    "nha trang",
+    "vung tau",
+    "dong nai",
+    "singapore",
+    "malaysia",
+    "thailand",
+    "philippines",
+    "japan",
+    "tokyo",
+    "osaka",
+)
+_JOB_ALLOWED_LOCATIONS: tuple[str, ...] = (
+    "ha noi",
+    "hanoi",
+    "hn",
+    "bac ninh",
+    "remote",
+    "wfh",
+    "work from home",
+    "lam viec tu xa",
+    "anywhere",
+    "worldwide",
+    "global",
+)
+_JOB_NON_DEV_TERMS: tuple[str, ...] = (
+    "business analyst",
+    "product owner",
+    "scrum master",
+    "project manager",
+    "data entry",
+    "hr recruiter",
+    "talent acquisition",
+    "sales executive",
+    "digital marketing",
+    "graphic designer",
+    "ui/ux designer",
+    "blender",
+    "3d artist",
+    "game artist",
+    "animator",
+    "sap consultant",
+    "erp consultant",
+)
+_JOB_DEV_ROLE_GUARDS: tuple[str, ...] = (
+    "engineer",
+    "developer",
+    "lap trinh",
+    "backend",
+    "back-end",
+    "back end",
+    "fullstack",
+    "full-stack",
+    "full stack",
+    "software",
+    "ai engineer",
+    "llm",
+    "rag",
+)
+_JOB_AI_STRONG_ROLES: tuple[str, ...] = (
+    "ai engineer",
+    "applied ai",
+    "llm engineer",
+    "rag engineer",
+    "genai engineer",
+    "generative ai engineer",
+    "ai agent",
+    "agentic ai",
+    "agentic",
+    "mlops",
+    "machine learning engineer",
+    "nlp engineer",
+    "ky su ai",
+    "lap trinh vien ai",
+)
+_JOB_AI_STACK_TERMS: tuple[str, ...] = (
+    "llm",
+    "rag",
+    "langchain",
+    "langgraph",
+    "llamaindex",
+    "qdrant",
+    "vector db",
+    "vectordb",
+    "ollama",
+    "openai api",
+    "gemini api",
+    "genai",
+    "generative ai",
+    "ai builder",
+    "prompt engineer",
+    "machine learning",
+    "deep learning",
+    "nlp",
+)
+_JOB_AI_DEV_PAIR_TERMS: tuple[str, ...] = (
+    "engineer",
+    "developer",
+    "python",
+    "fastapi",
+    "backend",
+    "back-end",
+    "back end",
+    "fullstack",
+    "full-stack",
+    "full stack",
+    "lap trinh",
+)
+_JOB_FS_STACK_TERMS: tuple[str, ...] = (
+    "java",
+    "spring boot",
+    "springboot",
+    "spring framework",
+    "spring mvc",
+    "spring cloud",
+    "java/spring",
+    "java spring",
+    "python",
+    "fastapi",
+    "c#",
+    "dotnet",
+    "asp.net",
+    "angular",
+    "react",
+    "reactjs",
+    "typescript",
+)
+_JOB_DOTNET_RE = re.compile(r"(?<![a-z0-9])\.net(?![a-z])")
+_JOB_FS_ROLE_TERMS: tuple[str, ...] = (
+    "fullstack",
+    "full-stack",
+    "full stack",
+    "backend",
+    "back-end",
+    "back end",
+    "software engineer",
+    "software developer",
+    "web developer",
+    "lap trinh vien",
+    "developer",
+    "engineer",
+    "dev",
+)
+
+
+def _has_job_intent(lowered: str, folded: str, source_name_lower: str = "") -> bool:
+    if source_name_lower and any(h in source_name_lower for h in _JOB_SOURCE_HINTS):
+        return True
+    if _JOB_DIRECT_TITLE_RE.search(folded):
+        return True
+    return any_term_matches(lowered, folded, _JOB_INTENT_TERMS) is not None
+
+
+def _is_clear_job_posting_without_promo(
+    lowered: str, folded: str, source_name_lower: str = ""
+) -> bool:
+    if not _has_job_intent(lowered, folded, source_name_lower):
+        return False
+    if any_term_matches(lowered, folded, _JOB_PROMO_OVERRIDE_TERMS):
+        return False
+    return any_term_matches(lowered, folded, _JOB_PROMO_GUARD_CUES) is not None
+
+
+def _passes_job_level(lowered: str, folded: str) -> bool:
+    has_yoe_mid = bool(_JOB_YOE_JUNIOR_MID_RE.search(folded))
+    has_explicit_mid = has_yoe_mid or (
+        any_term_matches(lowered, folded, _JOB_EXPLICIT_MID_SIGNALS) is not None
+    )
+    has_junior_mid = has_yoe_mid or (
+        any_term_matches(lowered, folded, _JOB_JUNIOR_MID_SIGNALS) is not None
+    )
+    if any_term_matches(lowered, folded, _JOB_INTERN_FRESHER_TERMS) and not has_explicit_mid:
+        return False
+    if any_term_matches(lowered, folded, _JOB_LEAD_HIGH_EXP_TERMS) and not has_junior_mid:
+        return False
+    if any_term_matches(lowered, folded, _JOB_SENIOR_TERMS) and not has_junior_mid:
+        return False
+    return True
+
+
+def _passes_job_location(lowered: str, folded: str) -> bool:
+    if any_term_matches(lowered, folded, _JOB_FOREIGN_GEO_LOCKS):
+        if not any_term_matches(lowered, folded, _JOB_VN_HOME_TERMS):
+            return False
+    if any_term_matches(lowered, folded, _JOB_NON_HANOI_ONSITE):
+        if not any_term_matches(lowered, folded, _JOB_ALLOWED_LOCATIONS):
+            return False
+    return True
+
+
+def _is_non_dev_job_only(lowered: str, folded: str) -> bool:
+    if not any_term_matches(lowered, folded, _JOB_NON_DEV_TERMS):
+        return False
+    return any_term_matches(lowered, folded, _JOB_DEV_ROLE_GUARDS) is None
+
+
+def _passes_job_common_gates(lowered: str, folded: str, source_name_lower: str = "") -> bool:
+    if not _has_job_intent(lowered, folded, source_name_lower):
+        return False
+    if not _passes_job_level(lowered, folded):
+        return False
+    if not _passes_job_location(lowered, folded):
+        return False
+    if _is_non_dev_job_only(lowered, folded):
+        return False
+    return True
+
+
+def _match_job_ai_engineer(lowered: str, folded: str, source_name_lower: str = "") -> list[str]:
+    if not _passes_job_common_gates(lowered, folded, source_name_lower):
+        return []
+    role = any_term_matches(lowered, folded, _JOB_AI_STRONG_ROLES)
+    if role:
+        return [f"job_ai_role:{role}"]
+    stack = any_term_matches(lowered, folded, _JOB_AI_STACK_TERMS)
+    if stack:
+        dev = any_term_matches(lowered, folded, _JOB_AI_DEV_PAIR_TERMS)
+        if dev:
+            return [f"job_ai_stack:{stack}", f"job_ai_dev:{dev}"]
+    return []
+
+
+def _match_job_fullstack_be(lowered: str, folded: str, source_name_lower: str = "") -> list[str]:
+    if not _passes_job_common_gates(lowered, folded, source_name_lower):
+        return []
+    stack = any_term_matches(lowered, folded, _JOB_FS_STACK_TERMS)
+    if not stack and _JOB_DOTNET_RE.search(folded):
+        stack = ".net"
+    if not stack:
+        return []
+    role = any_term_matches(lowered, folded, _JOB_FS_ROLE_TERMS)
+    if role:
+        return [f"job_fs_stack:{stack}", f"job_fs_role:{role}"]
     return []
 
 
@@ -889,6 +1384,8 @@ _CURATED_MATCHERS = {
     "ai_plans": _match_ai_plans,
     "free_vps": _match_free_vps,
     "goi_gemini": _match_goi_gemini,
+    "job_ai_engineer": _match_job_ai_engineer,
+    "job_fullstack_be": _match_job_fullstack_be,
 }
 
 CURATED_WATCH_SLUGS = frozenset(_CURATED_MATCHERS.keys())
@@ -942,9 +1439,15 @@ def _match_compiled_profile(
     return []
 
 
-def _match_watch(watch: WatchItemRecord, lowered: str, folded: str) -> list[str]:
+def _match_watch(
+    watch: WatchItemRecord, lowered: str, folded: str, source_name_lower: str = ""
+) -> list[str]:
     slug = watch.slug.strip().lower()
+    if slug in {"job_ai_engineer", "job_fullstack_be"}:
+        return _CURATED_MATCHERS[slug](lowered, folded, source_name_lower)
     if slug in _CURATED_MATCHERS:
+        if _is_clear_job_posting_without_promo(lowered, folded, source_name_lower):
+            return []
         return _CURATED_MATCHERS[slug](lowered, folded)
     if watch.rule_profile is not None and watch.rule_profile.is_usable():
         return _match_compiled_profile(watch.rule_profile, lowered, folded)
@@ -1071,8 +1574,9 @@ def evaluate_rule_filter(
     matched_signals: list[str] = []
     neg_rejected_any = False
 
+    source_name_lower = (post.source_name or "").strip().lower()
     for watch in watches:
-        signals = _match_watch(watch, lowered, folded)
+        signals = _match_watch(watch, lowered, folded, source_name_lower)
         if not signals:
             continue
         if _is_negative_example_hit(clean_title, watch):

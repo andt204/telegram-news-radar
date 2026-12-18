@@ -1053,7 +1053,9 @@ async def cmd_source(
                 )
                 ident, title = parsed.identifier, parsed.title
                 if parsed.source_type == "rss":
-                    ident, site_title = await discover_feed_url(ident, http_client)
+                    ident, site_title = await discover_feed_url(
+                        ident, http_client, rsshub_base_url=settings.rsshub_base_url
+                    )
                     title = site_title or title
                 poll_interval = (
                     30
@@ -1095,7 +1097,9 @@ async def cmd_source(
 
         if parsed.source_type == "rss":
             try:
-                ident, site_title = await discover_feed_url(ident, http_client)
+                ident, site_title = await discover_feed_url(
+                    ident, http_client, rsshub_base_url=settings.rsshub_base_url
+                )
                 if site_title:
                     title = site_title
             except Exception as exc:
