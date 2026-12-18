@@ -84,7 +84,7 @@ class Settings(BaseSettings):
     batch_triage_mode: Literal["off", "shadow", "enforce"] = "shadow"
     batch_triage_size: int = Field(default=15, ge=3, le=25)
     batch_triage_min_items: int = Field(default=3, ge=2, le=25)
-    batch_triage_window_sec: float = Field(default=8.0, ge=0.0, le=60.0)
+    batch_triage_window_sec: float = Field(default=20.0, ge=0.0, le=60.0)
     batch_triage_preview_chars: int = Field(default=240, ge=80, le=1000)
     digest_hour: int = Field(default=21, ge=0, le=23)
     digest_minute: int = Field(default=0, ge=0, le=59)

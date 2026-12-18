@@ -23,7 +23,6 @@ from app.models.schemas import (
 # Sources already pre-filtered cleanly upstream by topic/intent; fast-pass when any Watchlist is on.
 DEFAULT_FAST_PASS_SOURCES: tuple[str, ...] = (
     "geekwo",
-    "free-for-dev",
     "free-ai-apis",
 )
 

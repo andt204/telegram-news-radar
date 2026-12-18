@@ -531,7 +531,7 @@ class GeminiBackend:
         external_id: str,
         max_tokens: int = 1024,
         temperature: float = 0.1,
-        timeout: float = 30.0,
+        timeout: float = 45.0,
     ) -> tuple[dict[str, Any], str, list[AttemptRecord]]:
         del timeout
         config = types.GenerateContentConfig(
@@ -702,6 +702,37 @@ def build_openai_endpoints(settings: Settings) -> list[OpenAIEndpointSpec]:
     ]
 
 
+_UNQUOTED_TAG_MISSING_OPEN_RE = re.compile(
+    r'([\[,]\s*)(#[A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF-]+)"'
+)
+_UNQUOTED_TAG_BOTH_RE = re.compile(
+    r'([\[,]\s*)(#[A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF-]+)(?=\s*[,\]])'
+)
+_UNQUOTED_TAG_MISSING_CLOSE_RE = re.compile(
+    r'([\[,]\s*")(#[A-Za-z0-9_\u00C0-\u024F\u1E00-\u1EFF-]+)(?=\s*[,\]])'
+)
+
+
+def _repair_unquoted_json_hashtags(text: str) -> str:
+    """Quote unquoted `#Tag` items occasionally emitted by weaker JSON models."""
+    repaired = _UNQUOTED_TAG_MISSING_OPEN_RE.sub(r'\1"\2"', text)
+    repaired = _UNQUOTED_TAG_MISSING_CLOSE_RE.sub(r'\1\2"', repaired)
+    return _UNQUOTED_TAG_BOTH_RE.sub(r'\1"\2"', repaired)
+
+
+def _decode_first_json_object(text: str, decoder: json.JSONDecoder) -> str | None:
+    start = text.find("{")
+    while start != -1:
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                return json.dumps(obj, ensure_ascii=False)
+        except json.JSONDecodeError:
+            pass
+        start = text.find("{", start + 1)
+    return None
+
+
 def extract_json_payload(raw_text: str) -> str:
     """Strip <think> tags, fenced blocks, trailing text, and decode first JSON object."""
     cleaned = re.sub(
@@ -715,15 +746,15 @@ def extract_json_payload(raw_text: str) -> str:
     )
     candidates = [fenced.group(1).strip(), cleaned] if fenced else [cleaned]
     for candidate in candidates:
-        start = candidate.find("{")
-        while start != -1:
-            try:
-                obj, _ = decoder.raw_decode(candidate, start)
-                if isinstance(obj, dict):
-                    return json.dumps(obj, ensure_ascii=False)
-            except json.JSONDecodeError:
-                pass
-            start = candidate.find("{", start + 1)
+        decoded = _decode_first_json_object(candidate, decoder)
+        if decoded is not None:
+            return decoded
+    for candidate in candidates:
+        repaired = _repair_unquoted_json_hashtags(candidate)
+        if repaired != candidate:
+            decoded = _decode_first_json_object(repaired, decoder)
+            if decoded is not None:
+                return decoded
     start = candidates[0].find("{")
     end = candidates[0].rfind("}")
     if start != -1 and end > start:
@@ -846,7 +877,7 @@ class OpenAIBackend:
         parse_payload: Callable[[str], _T],
         max_tokens: int = 1536,
         temperature: float = 0.2,
-        timeout: float = 30.0,
+        timeout: float = 45.0,
         score_fn: Callable[[_T], tuple[int | None, int]] | None = None,
         attempts_out: list[AttemptRecord] | None = None,
     ) -> tuple[_T, OpenAIEndpointSpec]:
@@ -1017,7 +1048,7 @@ class OpenAIBackend:
         external_id: str,
         max_tokens: int = 1024,
         temperature: float = 0.1,
-        timeout: float = 30.0,
+        timeout: float = 45.0,
     ) -> tuple[dict[str, Any], str, list[AttemptRecord]]:
         attempts: list[AttemptRecord] = []
         parsed, spec = await self._run_openai_chain(
@@ -1054,7 +1085,7 @@ class OpenAIBackend:
                 parse_payload=AIAnalysisResult.model_validate_json,
                 max_tokens=1536,
                 temperature=0.2,
-                timeout=30.0,
+                timeout=45.0,
                 score_fn=lambda r: (r.relevance_score, len(r.matched_watch_slugs)),
                 attempts_out=attempts,
             )

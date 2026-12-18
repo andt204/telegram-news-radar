@@ -221,6 +221,20 @@ def test_multilanguage_signal_gate_and_dynamic_watch():
     assert d_fast.action == "pass"
     assert d_fast.stage == "source_fast_pass"
 
+    # free-for-dev is no longer fast-passed; off-topic repo changelog commits drop at Layer 0
+    free_for_dev_noise = _make_post(
+        source_type="rss",
+        source_name="free-for-dev Updates",
+        title="chore: fix broken link in README",
+        content="Updated formatting and fixed a typo in markdown table.",
+        url="https://github.com/ripienaar/free-for-dev/commit/abc123",
+    )
+    d_ffd = evaluate_rule_filter(
+        post=free_for_dev_noise, watches=watches, mode="enforce", filter_mode="strict"
+    )
+    assert d_ffd.action == "drop"
+    assert d_ffd.stage == "signal_gate"
+
     # Dynamic Watchlist fallback works automatically for newly added watches without code edits
     dyn_watches = [
         WatchItemRecord(

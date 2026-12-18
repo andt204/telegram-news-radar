@@ -683,3 +683,38 @@ def test_build_system_prompt_accented_vietnamese_and_deal_not_spam():
     assert "Bạn là trợ lý săn tin công nghệ" in prompt
     assert "KHÔNG phải spam/quảng cáo rác" in prompt
     assert "is_spam_or_ad = false" in prompt
+
+
+def test_extract_json_payload_repairs_unquoted_hashtags_without_breaking_valid_json():
+    from app.models.schemas import AIAnalysisResult
+
+    raw_missing_open = (
+        '{"is_spam_or_ad": false, "broad_category": "AI", '
+        '"matched_watch_slugs": [], "relevance_score": 3, "importance_score": 5, '
+        '"match_reason": "Không khớp", "title_vi": "Tin cộng đồng", '
+        '"summary_vi": "• Ý 1", "deal_info": null, '
+        '"tags": ["#AI", #OpenAI", "#Rant"]}'
+    )
+    parsed1 = AIAnalysisResult.model_validate_json(extract_json_payload(raw_missing_open))
+    assert parsed1.tags == ["#AI", "#OpenAI", "#Rant"]
+
+    raw_missing_both = (
+        '{"is_spam_or_ad": false, "broad_category": "Tech", '
+        '"matched_watch_slugs": [], "relevance_score": 4, "importance_score": 6, '
+        '"match_reason": "Không khớp", "title_vi": "Video showcase", '
+        '"summary_vi": "• Ý 1", "deal_info": null, '
+        '"tags": ["#VideoGen", #Showcase, #Demo]}'
+    )
+    parsed2 = AIAnalysisResult.model_validate_json(extract_json_payload(raw_missing_both))
+    assert parsed2.tags == ["#VideoGen", "#Showcase", "#Demo"]
+
+    raw_valid_with_hash_in_prose = (
+        '{"is_spam_or_ad": false, "broad_category": "AI", '
+        '"matched_watch_slugs": [], "relevance_score": 4, "importance_score": 5, '
+        '"match_reason": "Ghi chú #OpenAI, vẫn hợp lệ", '
+        '"title_vi": "Bài viết có #Tag", "summary_vi": "• Ý 1", '
+        '"deal_info": null, "tags": ["#OpenAI", "#AI"]}'
+    )
+    parsed3 = AIAnalysisResult.model_validate_json(extract_json_payload(raw_valid_with_hash_in_prose))
+    assert parsed3.match_reason == "Ghi chú #OpenAI, vẫn hợp lệ"
+    assert parsed3.tags == ["#OpenAI", "#AI"]
